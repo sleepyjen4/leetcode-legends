@@ -1,58 +1,56 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "./db";
 import {
-  fetchAllProblemDifficulties,
+  fetchProblemDifficulties,
   fetchRecentAcSubmissions,
   POINTS_BY_DIFFICULTY,
   DAILY_GOAL_POINTS,
   DEBT_PER_MISSED_DAY,
   type RecentAcSubmission,
+  type ProblemDifficulty,
 } from "./leetcode";
 import { zonedMidnightUtc, addDays, formatDateInTimezone } from "./date";
 
 export const GROUP_TIMEZONE = process.env.GROUP_TIMEZONE || "UTC";
 
-const CACHE_STALE_MS = 7 * 24 * 60 * 60 * 1000;
+async function difficultiesFor(
+  titleSlugs: string[],
+): Promise<Map<string, ProblemDifficulty>> {
+  const uniqueSlugs = [...new Set(titleSlugs)];
+  const cached = await prisma.problemCache.findMany({
+    where: { titleSlug: { in: uniqueSlugs } },
+  });
+  const difficulties = new Map<string, ProblemDifficulty>(
+    cached
+      .filter(
+        (problem) =>
+          problem.difficulty === "Easy" ||
+          problem.difficulty === "Medium" ||
+          problem.difficulty === "Hard",
+      )
+      .map((problem) => [
+        problem.titleSlug,
+        problem.difficulty as ProblemDifficulty,
+      ]),
+  );
+  const missing = uniqueSlugs.filter((slug) => !difficulties.has(slug));
+  if (missing.length === 0) return difficulties;
 
-export async function refreshProblemCache(): Promise<void> {
-  const map = await fetchAllProblemDifficulties();
-  const entries = Array.from(map.entries());
-
-  const BATCH_SIZE = 1000;
-  for (let i = 0; i < entries.length; i += BATCH_SIZE) {
-    const batch = entries.slice(i, i + BATCH_SIZE);
-    const rows = Prisma.join(
-      batch.map(
-        ([titleSlug, difficulty]) =>
-          Prisma.sql`(${titleSlug}, ${difficulty}, now())`,
-      ),
-    );
+  const fetched = await fetchProblemDifficulties(missing);
+  const rows = [...fetched].map(
+    ([titleSlug, difficulty]) =>
+      Prisma.sql`(${titleSlug}, ${difficulty}, now())`,
+  );
+  if (rows.length > 0) {
     await prisma.$executeRaw`
       INSERT INTO "ProblemCache" ("titleSlug", "difficulty", "updatedAt")
-      VALUES ${rows}
+      VALUES ${Prisma.join(rows)}
       ON CONFLICT ("titleSlug")
       DO UPDATE SET "difficulty" = EXCLUDED."difficulty", "updatedAt" = now()
     `;
   }
-}
-
-export async function ensureProblemCache(): Promise<void> {
-  const mostRecent = await prisma.problemCache.findFirst({
-    orderBy: { updatedAt: "desc" },
-  });
-  if (
-    !mostRecent ||
-    Date.now() - mostRecent.updatedAt.getTime() > CACHE_STALE_MS
-  ) {
-    await refreshProblemCache();
-  }
-}
-
-async function difficultyFor(titleSlug: string): Promise<string> {
-  const cached = await prisma.problemCache.findUnique({ where: { titleSlug } });
-  // Fall back to Easy (1pt) if a slug is missing from the cache rather than
-  // dropping the submission entirely — the next weekly refresh will correct it.
-  return cached?.difficulty ?? "Easy";
+  for (const [slug, difficulty] of fetched) difficulties.set(slug, difficulty);
+  return difficulties;
 }
 
 // Stores the earliest accepted timestamp seen per problem. On conflict we keep
@@ -111,10 +109,16 @@ export async function syncFriendForDate(
     orderBy: { firstAcceptedAt: "asc" },
   });
 
+  const difficulties = await difficultiesFor(
+    solvedToday.map(({ titleSlug }) => titleSlug),
+  );
   let pointsEarned = 0;
   const problemSlugs: string[] = [];
   for (const { titleSlug: slug } of solvedToday) {
-    const difficulty = await difficultyFor(slug);
+    const difficulty = difficulties.get(slug);
+    if (!difficulty) {
+      throw new Error(`No difficulty found for problem "${slug}"`);
+    }
     pointsEarned += POINTS_BY_DIFFICULTY[difficulty] ?? 1;
     problemSlugs.push(slug);
   }
@@ -137,7 +141,6 @@ export async function syncFriendForDate(
 }
 
 export async function syncAllFriends(dateStr: string) {
-  await ensureProblemCache();
   const friends = await prisma.friend.findMany();
 
   const results = [];
