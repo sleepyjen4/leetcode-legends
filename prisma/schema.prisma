@@ -20,6 +20,7 @@ model Friend {
   solvedProblems   SolvedProblem[]
   daysOff          DayOff[]
   studyPlans       StudyPlanMember[]
+  taskProgress     StudyTaskProgress[]
 }
 
 // First accepted submissions only!
@@ -83,15 +84,44 @@ model StudyPlan {
   members     StudyPlanMember[]
 }
 
+// One week (or any stretch) of a plan: a to-do list of tasks people tick off,
+// LeetCode counts that tick themselves, and specific problems.
 model StudySection {
-  id       String         @id @default(cuid())
-  planId   String
-  plan     StudyPlan      @relation(fields: [planId], references: [id], onDelete: Cascade)
-  title    String
-  notes    String?
-  position Int
-  dueDate  DateTime? // day key; due by the end of that day in each member's timezone
-  problems StudyProblem[]
+  id           String         @id @default(cuid())
+  planId       String
+  plan         StudyPlan      @relation(fields: [planId], references: [id], onDelete: Cascade)
+  title        String
+  notes        String?
+  position     Int
+  startDate    DateTime? // day key; null = the 7 days ending on dueDate
+  dueDate      DateTime? // day key; due by the end of that day in each member's timezone
+  targetEasy   Int            @default(0) // new problems to solve within the week, by difficulty
+  targetMedium Int            @default(0)
+  targetHard   Int            @default(0)
+  problems     StudyProblem[]
+  tasks        StudyTask[]
+}
+
+// A to-do item. target > 1 makes it a counter ("Mock interview swaps: 3").
+model StudyTask {
+  id        String              @id @default(cuid())
+  sectionId String
+  section   StudySection        @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  title     String
+  position  Int
+  target    Int                 @default(1)
+  progress  StudyTaskProgress[]
+}
+
+model StudyTaskProgress {
+  taskId    String
+  task      StudyTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  friendId  String
+  friend    Friend    @relation(fields: [friendId], references: [id], onDelete: Cascade)
+  count     Int
+  updatedAt DateTime  @updatedAt
+
+  @@id([taskId, friendId])
 }
 
 model StudyProblem {

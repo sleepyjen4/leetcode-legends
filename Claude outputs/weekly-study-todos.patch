@@ -1,0 +1,2489 @@
+diff --git a/README.md b/README.md
+index c8b3dfe..7825fc8 100644
+--- a/README.md
++++ b/README.md
+@@ -13,7 +13,7 @@ A tracker for the deal: 3+ LeetCode points a day (easy=1, medium=2, hard=3) or i
+ - **Calendar & stats:** each person's page has a month calendar (problems solved per day, coloured by goal met / missed / day off), plus current and longest streak, totals with an easy/medium/hard split, and goal hit rate.
+ - **Days off:** anyone can take a day off (today or later, never retroactively) from their page. It doesn't cost $5 and doesn't break a streak. Capped per calendar month by `MAX_DAYS_OFF_PER_MONTH` (default 2; 0 turns days off off).
+ - **Tracking-only members:** untick "daily challenge" on `/manage` for people who are only here for a study plan — they're synced and get a calendar, but never owe anything and don't appear in the standings or Discord posts.
+-- **Study plans (e.g. RSP):** `/plans` holds weekly problem lists with due dates. Paste LeetCode links, slugs or titles; each member's progress ticks itself off from their LeetCode submissions. There's a progress leaderboard, a per-week ✓/✗ grid, a "next up" problem for each person, and overdue flags. If the webhook is set, the reminder cron also posts when a section is due today or tomorrow and who's still behind.
++- **Study plans (e.g. RSP):** `/plans` holds weekly to-do lists. Each week has tasks people tick off (counters too, e.g. "Mock interview swaps x3"), LeetCode targets that tick themselves (new Easy/Medium/Hard problems first solved within that week, in each person's own timezone), and optional specific problems. "View as" on a plan shows one person's own checklist; the group view is a grid anyone can tick in. The dashboard and each person's page show this week's progress and overall progress. **+ create rsp plan** sets up the whole RSP 2026–27 program (14 weeks, 20 Nov to 23 Feb) from `src/lib/rsp-template.ts`. If the webhook is set, the reminder cron posts when a week is due today or tomorrow and tags whoever isn't done.
+ 
+ ## Local setup
+ 
+diff --git a/prisma/migrations/20261202000000_weekly_study_todos/migration.sql b/prisma/migrations/20261202000000_weekly_study_todos/migration.sql
+new file mode 100644
+index 0000000..c7f9111
+--- /dev/null
++++ b/prisma/migrations/20261202000000_weekly_study_todos/migration.sql
+@@ -0,0 +1,35 @@
++-- AlterTable
++ALTER TABLE "StudySection" ADD COLUMN "startDate" TIMESTAMP(3),
++ADD COLUMN "targetEasy" INTEGER NOT NULL DEFAULT 0,
++ADD COLUMN "targetMedium" INTEGER NOT NULL DEFAULT 0,
++ADD COLUMN "targetHard" INTEGER NOT NULL DEFAULT 0;
++
++-- CreateTable
++CREATE TABLE "StudyTask" (
++    "id" TEXT NOT NULL,
++    "sectionId" TEXT NOT NULL,
++    "title" TEXT NOT NULL,
++    "position" INTEGER NOT NULL,
++    "target" INTEGER NOT NULL DEFAULT 1,
++
++    CONSTRAINT "StudyTask_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "StudyTaskProgress" (
++    "taskId" TEXT NOT NULL,
++    "friendId" TEXT NOT NULL,
++    "count" INTEGER NOT NULL,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "StudyTaskProgress_pkey" PRIMARY KEY ("taskId","friendId")
++);
++
++-- AddForeignKey
++ALTER TABLE "StudyTask" ADD CONSTRAINT "StudyTask_sectionId_fkey" FOREIGN KEY ("sectionId") REFERENCES "StudySection"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "StudyTaskProgress" ADD CONSTRAINT "StudyTaskProgress_taskId_fkey" FOREIGN KEY ("taskId") REFERENCES "StudyTask"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "StudyTaskProgress" ADD CONSTRAINT "StudyTaskProgress_friendId_fkey" FOREIGN KEY ("friendId") REFERENCES "Friend"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 9223c2f..5b2759e 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -20,6 +20,7 @@ model Friend {
+   solvedProblems   SolvedProblem[]
+   daysOff          DayOff[]
+   studyPlans       StudyPlanMember[]
++  taskProgress     StudyTaskProgress[]
+ }
+ 
+ // First accepted submissions only!
+@@ -83,15 +84,44 @@ model StudyPlan {
+   members     StudyPlanMember[]
+ }
+ 
++// One week (or any stretch) of a plan: a to-do list of tasks people tick off,
++// LeetCode counts that tick themselves, and specific problems.
+ model StudySection {
+-  id       String         @id @default(cuid())
+-  planId   String
+-  plan     StudyPlan      @relation(fields: [planId], references: [id], onDelete: Cascade)
+-  title    String
+-  notes    String?
+-  position Int
+-  dueDate  DateTime? // day key; due by the end of that day in each member's timezone
+-  problems StudyProblem[]
++  id           String         @id @default(cuid())
++  planId       String
++  plan         StudyPlan      @relation(fields: [planId], references: [id], onDelete: Cascade)
++  title        String
++  notes        String?
++  position     Int
++  startDate    DateTime? // day key; null = the 7 days ending on dueDate
++  dueDate      DateTime? // day key; due by the end of that day in each member's timezone
++  targetEasy   Int            @default(0) // new problems to solve within the week, by difficulty
++  targetMedium Int            @default(0)
++  targetHard   Int            @default(0)
++  problems     StudyProblem[]
++  tasks        StudyTask[]
++}
++
++// A to-do item. target > 1 makes it a counter ("Mock interview swaps: 3").
++model StudyTask {
++  id        String              @id @default(cuid())
++  sectionId String
++  section   StudySection        @relation(fields: [sectionId], references: [id], onDelete: Cascade)
++  title     String
++  position  Int
++  target    Int                 @default(1)
++  progress  StudyTaskProgress[]
++}
++
++model StudyTaskProgress {
++  taskId    String
++  task      StudyTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
++  friendId  String
++  friend    Friend    @relation(fields: [friendId], references: [id], onDelete: Cascade)
++  count     Int
++  updatedAt DateTime  @updatedAt
++
++  @@id([taskId, friendId])
+ }
+ 
+ model StudyProblem {
+diff --git a/src/app/friend/[id]/page.tsx b/src/app/friend/[id]/page.tsx
+index 678708b..ba971ed 100644
+--- a/src/app/friend/[id]/page.tsx
++++ b/src/app/friend/[id]/page.tsx
+@@ -27,7 +27,8 @@ import { markDebtPaid, addDayOff, removeDayOff } from "@/lib/actions";
+ import { StreakFlame } from "@/components/StreakFlame";
+ import { Countdown } from "@/components/Countdown";
+ import { ProgressCalendar, type CalendarDay } from "@/components/ProgressCalendar";
+-import { ProgressBar } from "@/components/ProgressBar";
++import { WeekProgress } from "@/components/StudyTodo";
++import { loadPlan, pct } from "@/lib/plans";
+ 
+ export const dynamic = "force-dynamic";
+ 
+@@ -60,11 +61,7 @@ export default async function FriendPage({
+     include: {
+       results: { orderBy: { date: "desc" } },
+       daysOff: { orderBy: { date: "asc" } },
+-      studyPlans: {
+-        include: {
+-          plan: { include: { sections: { include: { problems: true } } } },
+-        },
+-      },
++      studyPlans: { select: { planId: true } },
+     },
+   });
+ 
+@@ -110,29 +107,22 @@ export default async function FriendPage({
+   );
+ 
+   // Study plan progress
+-  const planSlugs = friend.studyPlans.flatMap(({ plan }) =>
+-    plan.sections.flatMap((s) => s.problems.map((p) => p.titleSlug)),
+-  );
+-  const solvedPlanSlugs = new Set(
+-    (
+-      await prisma.solvedProblem.findMany({
+-        where: { friendId: friend.id, titleSlug: { in: planSlugs } },
+-        select: { titleSlug: true },
+-      })
+-    ).map((s) => s.titleSlug),
+-  );
+-  const plans = friend.studyPlans.map(({ plan }) => {
+-    const slugs = [
+-      ...new Set(
+-        plan.sections.flatMap((s) => s.problems.map((p) => p.titleSlug)),
+-      ),
++  const plans = (
++    await Promise.all(friend.studyPlans.map(({ planId }) => loadPlan(planId)))
++  ).flatMap((loaded) => {
++    const mine = loaded?.members.find((m) => m.friend.id === friend.id);
++    if (!loaded || !mine) return [];
++    const week = loaded.current ? mine.sections.get(loaded.current.id) : undefined;
++    return [
++      {
++        id: loaded.plan.id,
++        name: loaded.plan.name,
++        weekTitle: loaded.current?.title ?? null,
++        week,
++        overall: mine.overall,
++        overdueWeeks: mine.overdueWeeks,
++      },
+     ];
+-    return {
+-      id: plan.id,
+-      name: plan.name,
+-      total: slugs.length,
+-      solved: slugs.filter((s) => solvedPlanSlugs.has(s)).length,
+-    };
+   });
+ 
+   const upcomingDaysOff = friend.daysOff.filter(
+@@ -272,15 +262,23 @@ export default async function FriendPage({
+             {plans.map((p) => (
+               <li key={p.id}>
+                 <Link
+-                  href={`/plans/${p.id}`}
+-                  className="flex items-baseline justify-between font-mono text-xs text-text-primary hover:text-legend"
++                  href={`/plans/${p.id}?as=${friend.id}`}
++                  className="flex items-baseline justify-between gap-3 font-mono text-xs text-text-primary hover:text-legend"
+                 >
+                   <span>{p.name}</span>
+                   <span className="text-text-muted">
+-                    {p.solved}/{p.total}
++                    overall {pct(p.overall.done, p.overall.total)}%
++                    {p.overdueWeeks > 0 && (
++                      <span className="text-bounty"> · {p.overdueWeeks} behind</span>
++                    )}
+                   </span>
+                 </Link>
+-                <ProgressBar value={p.solved} total={p.total} className="mt-1.5" />
++                {p.week && p.weekTitle && (
++                  <div className="mt-1.5">
++                    <p className="font-mono text-[10px] text-text-faint">{p.weekTitle}</p>
++                    <WeekProgress done={p.week.done} total={p.week.total} className="mt-1" />
++                  </div>
++                )}
+               </li>
+             ))}
+           </ul>
+diff --git a/src/app/page.tsx b/src/app/page.tsx
+index 20d1d63..2f47d85 100644
+--- a/src/app/page.tsx
++++ b/src/app/page.tsx
+@@ -15,6 +15,8 @@ import { DAILY_GOAL_POINTS, DEBT_PER_MISSED_DAY } from "@/lib/leetcode";
+ import { triggerSyncNow } from "@/lib/actions";
+ import { StreakFlame } from "@/components/StreakFlame";
+ import { Countdown } from "@/components/Countdown";
++import { WeekProgress } from "@/components/StudyTodo";
++import { dueLabel, loadPlan, pct, weekRangeLabel } from "@/lib/plans";
+ 
+ export const dynamic = "force-dynamic";
+ 
+@@ -27,6 +29,16 @@ export default async function DashboardPage() {
+   });
+ 
+   const spectators = friendsRaw.filter((f) => !f.inDailyChallenge);
++
++  // Study plans with a week in progress (or coming up), newest first.
++  const planIds = await prisma.studyPlan.findMany({
++    orderBy: { createdAt: "desc" },
++    select: { id: true },
++    take: 3,
++  });
++  const plans = (await Promise.all(planIds.map((p) => loadPlan(p.id)))).filter(
++    (p) => p !== null && p.current !== null && p.members.length > 0,
++  ) as NonNullable<Awaited<ReturnType<typeof loadPlan>>>[];
+   const board = friendsRaw
+     .filter((f) => f.inDailyChallenge)
+     .map((friend) => {
+@@ -230,6 +242,63 @@ export default async function DashboardPage() {
+         </ul>
+       )}
+ 
++      {plans.map(({ plan, members, current, meta }) => {
++        const week = current!;
++        const wm = meta.get(week.id)!;
++        const due = wm.dueStr ? dueLabel(wm.dueStr, groupToday) : null;
++        const rows = [...members].sort((a, b) => {
++          const pa = a.sections.get(week.id)!;
++          const pb = b.sections.get(week.id)!;
++          return pct(pb.done, pb.total) - pct(pa.done, pa.total) || a.friend.name.localeCompare(b.friend.name);
++        });
++        return (
++          <section key={plan.id} className="rise-in mt-10" style={{ animationDelay: "300ms" }}>
++            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
++              <h2 className="font-display text-sm font-semibold tracking-[0.25em] text-text-muted uppercase">
++                <Link href={`/plans/${plan.id}`} className="hover:text-legend">
++                  {plan.name}
++                </Link>
++              </h2>
++              <span className="font-mono text-xs text-text-faint">
++                {wm.status === "upcoming" ? "next" : "this week"}: {week.title} · {weekRangeLabel(wm)}
++                {due && (
++                  <>
++                    {" · "}
++                    <span className={due.className}>{due.text}</span>
++                  </>
++                )}
++              </span>
++            </div>
++            <ul className="flex flex-col gap-1.5 border border-border bg-surface px-4 py-3">
++              {rows.map((m) => {
++                const wk = m.sections.get(week.id)!;
++                return (
++                  <li
++                    key={m.friend.id}
++                    className="grid grid-cols-[6.5rem_1fr_auto] items-center gap-3 sm:grid-cols-[9rem_1fr_8rem]"
++                  >
++                    <Link
++                      href={`/plans/${plan.id}?as=${m.friend.id}`}
++                      className="truncate font-display text-sm font-semibold text-text-primary hover:text-legend"
++                      title={`${m.friend.name}'s to-do list`}
++                    >
++                      {m.friend.name}
++                    </Link>
++                    <WeekProgress done={wk.done} total={wk.total} />
++                    <span className="text-right font-mono text-[10px] text-text-faint">
++                      overall {pct(m.overall.done, m.overall.total)}%
++                      {m.overdueWeeks > 0 && (
++                        <span className="text-bounty"> · {m.overdueWeeks} behind</span>
++                      )}
++                    </span>
++                  </li>
++                );
++              })}
++            </ul>
++          </section>
++        );
++      })}
++
+       {spectators.length > 0 && (
+         <p className="mt-6 font-mono text-xs text-text-faint">
+           Also tracking (not in the daily challenge):{" "}
+diff --git a/src/app/plans/[id]/page.tsx b/src/app/plans/[id]/page.tsx
+index 9e09bfc..4f5a444 100644
+--- a/src/app/plans/[id]/page.tsx
++++ b/src/app/plans/[id]/page.tsx
+@@ -1,28 +1,33 @@
+ import Link from "next/link";
+ import { notFound } from "next/navigation";
+ import { prisma } from "@/lib/db";
+-import { loadPlan } from "@/lib/plans";
++import {
++  DIFFICULTIES,
++  dueLabel,
++  loadPlan,
++  pct,
++  weekRangeLabel,
++  type LoadedPlan,
++  type PlanMember,
++} from "@/lib/plans";
+ import {
+   addProblems,
+   addSection,
++  addTasks,
+   deletePlan,
+   deleteSection,
+   moveSection,
+   removeProblem,
++  removeTask,
+   setPlanMembers,
+   updatePlan,
+   updateSection,
+ } from "@/lib/plan-actions";
+ import { triggerSyncNow } from "@/lib/actions";
+ import { GROUP_TIMEZONE, friendTimezone } from "@/lib/scoring";
+-import {
+-  daysBetween,
+-  dayKeyToStr,
+-  formatDateLabel,
+-  todayInTimezone,
+-} from "@/lib/date";
++import { todayInTimezone } from "@/lib/date";
+ import { leetcodeProblemUrl, slugToTitle } from "@/lib/leetcode";
+-import { ProgressBar } from "@/components/ProgressBar";
++import { AutoBadge, TaskControl, WeekProgress } from "@/components/StudyTodo";
+ 
+ export const dynamic = "force-dynamic";
+ 
+@@ -36,14 +41,10 @@ const field =
+   "border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-text-primary outline-none placeholder:text-text-faint focus:border-legend";
+ const smallButton =
+   "cursor-pointer border border-border-strong px-2.5 py-1.5 font-mono text-[10px] font-bold tracking-widest text-text-muted uppercase transition-colors hover:text-legend";
++const dangerButton =
++  "cursor-pointer border border-bounty/30 px-2.5 py-1.5 font-mono text-[10px] font-bold tracking-widest text-bounty uppercase hover:bg-bounty-dim";
+ 
+-function dueLabel(dueStr: string, today: string): { text: string; className: string } {
+-  const diff = daysBetween(today, dueStr);
+-  if (diff < 0) return { text: "past due", className: "text-text-faint" };
+-  if (diff === 0) return { text: "due today", className: "text-bounty" };
+-  if (diff === 1) return { text: "due tomorrow", className: "text-pending" };
+-  return { text: `due in ${diff} days`, className: diff <= 3 ? "text-pending" : "text-text-muted" };
+-}
++type Section = LoadedPlan["plan"]["sections"][number];
+ 
+ export default async function PlanPage({
+   params,
+@@ -59,16 +60,31 @@ export default async function PlanPage({
+ 
+   const loaded = await loadPlan(id);
+   if (!loaded) notFound();
+-  const { plan, slugs, members, difficultyBySlug } = loaded;
++  const { plan, members, meta, current } = loaded;
++
++  // "View as" — one person's to-do list instead of the group grid.
++  const me = members.find((m) => m.friend.id === sp.as) ?? null;
+   const roster = editing
+     ? await prisma.friend.findMany({ orderBy: { name: "asc" } })
+     : [];
+   const memberIds = new Set(members.map((m) => m.friend.id));
+   const groupToday = todayInTimezone(GROUP_TIMEZONE);
++  const base = `/plans/${plan.id}`;
++  const viewHref = (friendId?: string) =>
++    friendId ? `${base}?as=${friendId}` : base;
+ 
+-  const leaderboard = [...members].sort(
+-    (a, b) => b.solvedCount - a.solvedCount || a.friend.name.localeCompare(b.friend.name),
+-  );
++  const currentMeta = current ? meta.get(current.id)! : null;
++  const board = current
++    ? [...members].sort((a, b) => {
++        const pa = a.sections.get(current.id)!;
++        const pb = b.sections.get(current.id)!;
++        return (
++          pct(pb.done, pb.total) - pct(pa.done, pa.total) ||
++          pct(b.overall.done, b.overall.total) - pct(a.overall.done, a.overall.total) ||
++          a.friend.name.localeCompare(b.friend.name)
++        );
++      })
++    : [];
+ 
+   return (
+     <main className="relative z-10 mx-auto w-full max-w-4xl flex-1 px-5 py-14 sm:py-20">
+@@ -80,7 +96,7 @@ export default async function PlanPage({
+       </Link>
+ 
+       <header
+-        className="rise-in mt-5 mb-8 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"
++        className="rise-in mt-5 mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"
+         style={{ animationDelay: "60ms" }}
+       >
+         <div className="min-w-0">
+@@ -92,10 +108,6 @@ export default async function PlanPage({
+               {plan.description}
+             </p>
+           )}
+-          <p className="mt-2 font-mono text-xs text-text-faint">
+-            {members.length} member{members.length === 1 ? "" : "s"} · {slugs.length} problem
+-            {slugs.length === 1 ? "" : "s"}
+-          </p>
+         </div>
+         <div className="flex shrink-0 gap-2">
+           <form action={triggerSyncNow}>
+@@ -104,7 +116,7 @@ export default async function PlanPage({
+             </button>
+           </form>
+           <Link
+-            href={editing ? `/plans/${plan.id}` : `/plans/${plan.id}?edit=1`}
++            href={editing ? base : `${base}?edit=1`}
+             className={`${smallButton} ${editing ? "border-legend/50 text-legend" : ""}`}
+           >
+             {editing ? "✓ done editing" : "✎ edit plan"}
+@@ -118,264 +130,163 @@ export default async function PlanPage({
+         </p>
+       )}
+ 
+-      {members.length > 0 && slugs.length > 0 && (
+-        <section className="rise-in mb-8" style={{ animationDelay: "100ms" }}>
+-          <h2 className="mb-3 font-display text-sm font-semibold tracking-[0.25em] text-text-muted uppercase">
+-            Progress
+-          </h2>
+-          <ul className="flex flex-col gap-2">
+-            {leaderboard.map((m, i) => (
+-              <li key={m.friend.id} className="border border-border bg-surface px-4 py-3">
+-                <div className="flex items-center gap-3">
+-                  <span
+-                    className={`hex-badge flex h-7 w-7 shrink-0 items-center justify-center font-display text-xs font-bold ${
+-                      i === 0 && m.solvedCount > 0 ? "bg-pending text-bg" : "bg-white/10 text-text-muted"
+-                    }`}
+-                  >
+-                    {i + 1}
++      {members.length > 0 && !editing && (
++        <nav
++          aria-label="View as"
++          className="rise-in mb-6 flex flex-wrap items-center gap-1.5 font-mono text-[11px]"
++          style={{ animationDelay: "80ms" }}
++        >
++          <span className="mr-1 tracking-widest text-text-faint uppercase">view</span>
++          <Link
++            href={viewHref()}
++            className={`border px-2.5 py-1 ${!me ? "border-legend/50 bg-legend-dim text-legend" : "border-border text-text-muted hover:text-legend"}`}
++          >
++            everyone
++          </Link>
++          {members.map((m) => (
++            <Link
++              key={m.friend.id}
++              href={viewHref(m.friend.id)}
++              className={`border px-2.5 py-1 ${me?.friend.id === m.friend.id ? "border-legend/50 bg-legend-dim text-legend" : "border-border text-text-muted hover:text-legend"}`}
++            >
++              {m.friend.name}
++            </Link>
++          ))}
++        </nav>
++      )}
++
++      {current && currentMeta && members.length > 0 && !editing && (
++        <section
++          className="rise-in mb-8 border border-legend/30 bg-surface p-4"
++          style={{ animationDelay: "100ms" }}
++        >
++          <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
++            <h2 className="font-display text-sm font-semibold tracking-[0.2em] text-legend uppercase">
++              {currentMeta.status === "upcoming" ? "Up next" : "This week"} · {current.title}
++            </h2>
++            <p className="font-mono text-xs text-text-muted">
++              {weekRangeLabel(currentMeta)}
++              {currentMeta.dueStr && (
++                <>
++                  {" · "}
++                  <span className={dueLabel(currentMeta.dueStr, groupToday).className}>
++                    {dueLabel(currentMeta.dueStr, groupToday).text}
+                   </span>
++                </>
++              )}
++            </p>
++          </div>
++          <ul className="flex flex-col gap-2">
++            {board.map((m) => {
++              const wk = m.sections.get(current.id)!;
++              return (
++                <li key={m.friend.id} className="grid grid-cols-[7rem_1fr_auto] items-center gap-3 sm:grid-cols-[9rem_1fr_9rem]">
+                   <Link
+-                    href={`/friend/${m.friend.id}`}
+-                    className="min-w-0 flex-1 truncate font-display text-sm font-semibold text-text-primary hover:text-legend"
++                    href={viewHref(m.friend.id)}
++                    className="truncate font-display text-sm font-semibold text-text-primary hover:text-legend"
+                   >
+                     {m.friend.name}
+                   </Link>
+-                  {m.overdue > 0 && (
+-                    <span className="border border-bounty/40 bg-bounty-dim px-1.5 py-0.5 font-mono text-[10px] font-bold text-bounty">
+-                      {m.overdue} overdue
+-                    </span>
+-                  )}
+-                  <span className="shrink-0 font-mono text-xs text-text-muted">
+-                    {m.solvedCount}/{slugs.length}
++                  <WeekProgress done={wk.done} total={wk.total} />
++                  <span className="text-right font-mono text-[10px] text-text-faint">
++                    overall {pct(m.overall.done, m.overall.total)}%
++                    {m.overdueWeeks > 0 && (
++                      <span className="ml-1.5 text-bounty">
++                        · {m.overdueWeeks} wk behind
++                      </span>
++                    )}
+                   </span>
+-                </div>
+-                <ProgressBar value={m.solvedCount} total={slugs.length} className="mt-2" />
+-                {m.nextUp ? (
+-                  <p className="mt-1.5 font-mono text-[11px] text-text-faint">
+-                    next up:{" "}
+-                    <a
+-                      href={leetcodeProblemUrl(m.nextUp)}
+-                      target="_blank"
+-                      rel="noopener noreferrer"
+-                      className="text-legend underline-offset-2 hover:underline"
+-                    >
+-                      {slugToTitle(m.nextUp)} ↗
+-                    </a>
+-                  </p>
+-                ) : (
+-                  <p className="mt-1.5 font-mono text-[11px] text-legend">all done 🎉</p>
+-                )}
+-              </li>
+-            ))}
++                </li>
++              );
++            })}
+           </ul>
+         </section>
+       )}
+ 
+-      <section className="flex flex-col gap-5">
++      {me && (
++        <p className="mb-4 font-mono text-xs text-text-muted">
++          <span className="text-text-primary">{me.friend.name}&apos;s to-do list</span> ·
++          overall {pct(me.overall.done, me.overall.total)}% · LeetCode weeks run
++          midnight to midnight in {friendTimezone(me.friend).replaceAll("_", " ")}
++        </p>
++      )}
++
++      <section className="flex flex-col gap-3">
+         {plan.sections.length === 0 && !editing && (
+           <p className="border border-dashed border-border bg-surface/50 p-6 font-mono text-sm text-text-muted">
+-            <span className="blink-cursor text-legend">&gt; no sections yet</span>
++            <span className="blink-cursor text-legend">&gt; no weeks yet</span>
+             <br />
+-            <Link href={`/plans/${plan.id}?edit=1`} className="mt-2 inline-block text-legend underline underline-offset-4">
++            <Link href={`${base}?edit=1`} className="mt-2 inline-block text-legend underline underline-offset-4">
+               add week 1
+             </Link>
+           </p>
+         )}
+ 
+         {plan.sections.map((section, si) => {
+-          const dueStr = section.dueDate ? dayKeyToStr(section.dueDate) : null;
+-          const due = dueStr ? dueLabel(dueStr, groupToday) : null;
++          const m = meta.get(section.id)!;
++          const isCurrent = section.id === current?.id;
++          const groupDone = members.reduce((n, mm) => n + mm.sections.get(section.id)!.done, 0);
++          const groupTotal = members.reduce((n, mm) => n + mm.sections.get(section.id)!.total, 0);
++          const mine = me?.sections.get(section.id);
++          const summaryProgress = mine ?? { done: groupDone, total: groupTotal };
++          const badge =
++            m.status === "past"
++              ? mine?.overdue
++                ? { text: "behind", className: "border-bounty/40 text-bounty" }
++                : { text: "past", className: "border-border text-text-faint" }
++              : isCurrent
++                ? { text: m.status === "upcoming" ? "next" : "this week", className: "border-legend/40 bg-legend-dim text-legend" }
++                : null;
++
+           return (
+-            <article key={section.id} className="border border-border bg-surface">
+-              <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border px-4 py-3">
+-                <h3 className="font-display text-base font-semibold text-text-primary">
++            <details
++              key={section.id}
++              open={isCurrent || editing || (!!mine?.overdue)}
++              className={`group border bg-surface ${isCurrent ? "border-legend/40" : "border-border"}`}
++            >
++              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-3">
++                <span className="inline-block font-mono text-xs text-text-muted transition-transform group-open:rotate-90">
++                  ▸
++                </span>
++                <h3 className="min-w-0 flex-1 font-display text-base font-semibold text-text-primary">
+                   {section.title}
+                 </h3>
+-                {dueStr && due && (
+-                  <p className="font-mono text-xs">
+-                    <span className="text-text-muted">{formatDateLabel(section.dueDate!)}</span>
+-                    {" · "}
+-                    <span className={due.className}>{due.text}</span>
+-                  </p>
++                {badge && (
++                  <span className={`border px-1.5 py-0.5 font-mono text-[9px] font-bold tracking-widest uppercase ${badge.className}`}>
++                    {badge.text}
++                  </span>
+                 )}
++                <span className="font-mono text-[11px] text-text-faint">{weekRangeLabel(m)}</span>
++                <WeekProgress
++                  done={summaryProgress.done}
++                  total={summaryProgress.total}
++                  className="w-full sm:w-36"
++                />
++              </summary>
++
++              <div className="border-t border-border">
+                 {section.notes && (
+-                  <p className="w-full whitespace-pre-line font-mono text-xs text-text-muted">
++                  <p className="border-b border-border/60 px-4 py-2 whitespace-pre-line font-mono text-xs text-text-muted">
+                     {section.notes}
+                   </p>
+                 )}
++                {me ? (
++                  <PersonalTodo loaded={loaded} section={section} me={me} />
++                ) : (
++                  <GroupGrid loaded={loaded} section={section} editing={editing} />
++                )}
++                {editing && (
++                  <SectionEditor
++                    planId={plan.id}
++                    section={section}
++                    startStr={m.startStr}
++                    dueStr={m.dueStr}
++                    first={si === 0}
++                    last={si === plan.sections.length - 1}
++                  />
++                )}
+               </div>
+-
+-              {section.problems.length > 0 && (
+-                <div className="overflow-x-auto">
+-                  <table className="w-full border-collapse font-mono text-xs">
+-                    <thead>
+-                      <tr className="text-text-faint">
+-                        <th className="px-4 py-2 text-left text-[10px] font-normal tracking-widest uppercase">
+-                          Problem
+-                        </th>
+-                        {members.map((m) => (
+-                          <th
+-                            key={m.friend.id}
+-                            title={m.friend.name}
+-                            className="w-14 px-1 py-2 text-center text-[10px] font-normal"
+-                          >
+-                            <span className="inline-block max-w-14 truncate align-bottom">
+-                              {m.friend.name}
+-                            </span>
+-                          </th>
+-                        ))}
+-                        {editing && <th className="w-8" />}
+-                      </tr>
+-                    </thead>
+-                    <tbody>
+-                      {section.problems.map((p) => {
+-                        const difficulty = difficultyBySlug.get(p.titleSlug);
+-                        return (
+-                          <tr key={p.id} className="border-t border-border/60">
+-                            <td className="px-4 py-2">
+-                              <span className="flex items-center gap-2">
+-                                {difficulty && (
+-                                  <span
+-                                    className={`shrink-0 border px-1.5 py-px text-[9px] font-bold tracking-widest uppercase ${DIFFICULTY_TAG_CLASSES[difficulty] ?? ""}`}
+-                                  >
+-                                    {difficulty[0]}
+-                                  </span>
+-                                )}
+-                                <a
+-                                  href={leetcodeProblemUrl(p.titleSlug)}
+-                                  target="_blank"
+-                                  rel="noopener noreferrer"
+-                                  className="truncate text-text-primary underline-offset-2 hover:text-legend hover:underline"
+-                                >
+-                                  {slugToTitle(p.titleSlug)}
+-                                </a>
+-                              </span>
+-                            </td>
+-                            {members.map((m) => {
+-                              const at = m.solved.get(p.titleSlug);
+-                              const overdue = !at && dueStr !== null && dueStr < m.today;
+-                              return (
+-                                <td
+-                                  key={m.friend.id}
+-                                  className="px-1 py-2 text-center"
+-                                  title={
+-                                    at
+-                                      ? `${m.friend.name} solved it ${at.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: friendTimezone(m.friend) })}`
+-                                      : overdue
+-                                        ? `${m.friend.name}: overdue`
+-                                        : `${m.friend.name}: not yet`
+-                                  }
+-                                >
+-                                  {at ? (
+-                                    <span className="text-legend">✓</span>
+-                                  ) : overdue ? (
+-                                    <span className="text-bounty">✗</span>
+-                                  ) : (
+-                                    <span className="text-text-faint">·</span>
+-                                  )}
+-                                </td>
+-                              );
+-                            })}
+-                            {editing && (
+-                              <td className="pr-3 text-right">
+-                                <form
+-                                  action={async () => {
+-                                    "use server";
+-                                    await removeProblem(plan.id, p.id);
+-                                  }}
+-                                >
+-                                  <button
+-                                    type="submit"
+-                                    aria-label={`Remove ${slugToTitle(p.titleSlug)}`}
+-                                    className="cursor-pointer text-text-faint hover:text-bounty"
+-                                  >
+-                                    ×
+-                                  </button>
+-                                </form>
+-                              </td>
+-                            )}
+-                          </tr>
+-                        );
+-                      })}
+-                      {members.length > 0 && (
+-                        <tr className="border-t border-border text-text-muted">
+-                          <td className="px-4 py-2 text-[10px] tracking-widest uppercase">Done</td>
+-                          {members.map((m) => {
+-                            const n = section.problems.filter((p) => m.solved.has(p.titleSlug)).length;
+-                            return (
+-                              <td
+-                                key={m.friend.id}
+-                                className={`px-1 py-2 text-center text-[11px] ${
+-                                  n === section.problems.length ? "font-bold text-legend" : ""
+-                                }`}
+-                              >
+-                                {n}/{section.problems.length}
+-                              </td>
+-                            );
+-                          })}
+-                          {editing && <td />}
+-                        </tr>
+-                      )}
+-                    </tbody>
+-                  </table>
+-                </div>
+-              )}
+-
+-              {editing && (
+-                <div className="flex flex-col gap-3 border-t border-border bg-bg/40 px-4 py-4">
+-                  <form
+-                    action={async (formData: FormData) => {
+-                      "use server";
+-                      await addProblems(plan.id, section.id, formData);
+-                    }}
+-                    className="flex flex-col gap-2"
+-                  >
+-                    <textarea
+-                      name="problems"
+-                      rows={2}
+-                      required
+-                      placeholder={"Paste LeetCode links or slugs, one per line\nhttps://leetcode.com/problems/two-sum/"}
+-                      className={field}
+-                    />
+-                    <button type="submit" className={`${smallButton} self-start`}>
+-                      + add problems
+-                    </button>
+-                  </form>
+-                  <form
+-                    action={async (formData: FormData) => {
+-                      "use server";
+-                      await updateSection(plan.id, section.id, formData);
+-                    }}
+-                    className="flex flex-wrap items-center gap-2"
+-                  >
+-                    <input name="title" defaultValue={section.title} required aria-label="Section title" className={`${field} flex-1`} />
+-                    <input type="date" name="dueDate" defaultValue={dueStr ?? ""} aria-label="Due date" className={field} />
+-                    <input name="notes" defaultValue={section.notes ?? ""} placeholder="notes" aria-label="Notes" className={`${field} w-full`} />
+-                    <button type="submit" className={smallButton}>save</button>
+-                  </form>
+-                  <div className="flex gap-2">
+-                    {si > 0 && (
+-                      <form action={async () => { "use server"; await moveSection(plan.id, section.id, -1); }}>
+-                        <button type="submit" className={smallButton}>↑ move up</button>
+-                      </form>
+-                    )}
+-                    {si < plan.sections.length - 1 && (
+-                      <form action={async () => { "use server"; await moveSection(plan.id, section.id, 1); }}>
+-                        <button type="submit" className={smallButton}>↓ move down</button>
+-                      </form>
+-                    )}
+-                    <form className="ml-auto" action={async () => { "use server"; await deleteSection(plan.id, section.id); }}>
+-                      <button
+-                        type="submit"
+-                        className="cursor-pointer border border-bounty/30 px-2.5 py-1.5 font-mono text-[10px] font-bold tracking-widest text-bounty uppercase hover:bg-bounty-dim"
+-                      >
+-                        delete section
+-                      </button>
+-                    </form>
+-                  </div>
+-                </div>
+-              )}
+-            </article>
++            </details>
+           );
+         })}
+       </section>
+@@ -383,44 +294,38 @@ export default async function PlanPage({
+       {editing && (
+         <div className="mt-8 flex flex-col gap-5">
+           <form
+-            action={async (formData: FormData) => {
+-              "use server";
+-              await addSection(plan.id, formData);
+-            }}
++            action={addSection.bind(null, plan.id)}
+             className="flex flex-col gap-2 border border-legend/30 bg-surface p-4"
+           >
+             <h2 className="font-display text-sm font-semibold tracking-[0.2em] text-legend uppercase">
+-              + New section
++              + New week
+             </h2>
+-            <div className="flex flex-wrap gap-2">
+-              <input
+-                name="title"
+-                required
+-                placeholder={`Week ${plan.sections.length + 1} — Arrays & Hashing`}
+-                className={`${field} flex-1`}
+-              />
+-              <label className="flex items-center gap-1.5 font-mono text-[10px] tracking-widest text-text-muted uppercase">
+-                due
+-                <input type="date" name="dueDate" className={field} />
+-              </label>
+-            </div>
+-            <input name="notes" placeholder="notes (optional) — e.g. reading, meeting link" className={field} />
++            <input
++              name="title"
++              required
++              placeholder={`Week ${plan.sections.length + 1} — Arrays & Hashing`}
++              className={field}
++            />
++            <SectionFields />
++            <textarea
++              name="tasks"
++              rows={4}
++              placeholder={"To-do items, one per line\nRead ADM ch. 3–5\nImplement a linked list\nMock interview swaps x3"}
++              className={field}
++            />
+             <textarea
+               name="problems"
+-              rows={3}
+-              placeholder={"Problems (optional) — paste LeetCode links or slugs, one per line"}
++              rows={2}
++              placeholder="Specific problems (optional) — LeetCode links, slugs or titles, one per line"
+               className={field}
+             />
+             <button type="submit" className={`${smallButton} self-start`}>
+-              create section
++              create week
+             </button>
+           </form>
+ 
+           <form
+-            action={async (formData: FormData) => {
+-              "use server";
+-              await setPlanMembers(plan.id, formData);
+-            }}
++            action={setPlanMembers.bind(null, plan.id)}
+             className="flex flex-col gap-3 border border-border bg-surface p-4"
+           >
+             <h2 className="font-display text-sm font-semibold tracking-[0.2em] text-text-muted uppercase">
+@@ -459,10 +364,7 @@ export default async function PlanPage({
+           </form>
+ 
+           <form
+-            action={async (formData: FormData) => {
+-              "use server";
+-              await updatePlan(plan.id, formData);
+-            }}
++            action={updatePlan.bind(null, plan.id)}
+             className="flex flex-col gap-2 border border-border bg-surface p-4"
+           >
+             <h2 className="font-display text-sm font-semibold tracking-[0.2em] text-text-muted uppercase">
+@@ -481,16 +383,8 @@ export default async function PlanPage({
+             </button>
+           </form>
+ 
+-          <form
+-            action={async () => {
+-              "use server";
+-              await deletePlan(plan.id);
+-            }}
+-          >
+-            <button
+-              type="submit"
+-              className="cursor-pointer border border-bounty/30 px-3 py-1.5 font-mono text-[10px] font-bold tracking-widest text-bounty uppercase hover:bg-bounty-dim"
+-            >
++          <form action={deletePlan.bind(null, plan.id)}>
++            <button type="submit" className={dangerButton}>
+               delete plan
+             </button>
+           </form>
+@@ -498,10 +392,396 @@ export default async function PlanPage({
+       )}
+ 
+       <p className="mt-8 font-mono text-[11px] text-text-faint">
+-        ✓ = solved on LeetCode (first accepted submission). Picked up on each
+-        sync from people&apos;s recent submissions, so problems solved before
+-        they joined the tracker won&apos;t show.
++        Tasks are ticked by hand (anyone can tick for anyone — honour system).{" "}
++        <span className="border border-border px-1 text-[8px] tracking-widest uppercase">auto</span>{" "}
++        items tick themselves: LeetCode targets count new problems first solved
++        within the week, in each person&apos;s own timezone.
+       </p>
+     </main>
+   );
+ }
++
++// One person's week as a checklist.
++function PersonalTodo({
++  loaded,
++  section,
++  me,
++}: {
++  loaded: LoadedPlan;
++  section: Section;
++  me: PlanMember;
++}) {
++  const progress = me.sections.get(section.id)!;
++  const { dueStr } = loaded.meta.get(section.id)!;
++  const pastDue = !!dueStr && dueStr < me.today;
++  const targets = loaded.targetsOf(section);
++  const hasTargets = DIFFICULTIES.some((d) => targets[d] > 0);
++
++  if (progress.total === 0)
++    return <p className="px-4 py-3 font-mono text-xs text-text-faint">Nothing on this week&apos;s list.</p>;
++
++  return (
++    <ul className="flex flex-col divide-y divide-border/50">
++      {section.tasks.map((task) => {
++        const count = progress.taskCounts.get(task.id) ?? 0;
++        const done = count >= task.target;
++        return (
++          <li key={task.id} className="flex items-center gap-3 px-4 py-2">
++            <TaskControl
++              planId={loaded.plan.id}
++              taskId={task.id}
++              friendId={me.friend.id}
++              count={count}
++              target={task.target}
++              overdue={pastDue && !done}
++              label={task.title}
++            />
++            <span
++              className={`flex-1 font-mono text-xs ${done ? "text-text-faint line-through decoration-legend/50" : pastDue ? "text-bounty" : "text-text-primary"}`}
++            >
++              {task.title}
++            </span>
++          </li>
++        );
++      })}
++
++      {hasTargets && (
++        <li className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5">
++          <span className="flex items-center gap-2 font-mono text-xs text-text-primary">
++            LeetCode this week <AutoBadge />
++          </span>
++          {DIFFICULTIES.filter((d) => targets[d] > 0).map((d) => {
++            const n = progress.solvedInWeek[d];
++            const met = n >= targets[d];
++            return (
++              <span
++                key={d}
++                className={`border px-2 py-0.5 font-mono text-[11px] font-bold ${
++                  met ? DIFFICULTY_TAG_CLASSES[d] : pastDue ? "border-bounty/40 text-bounty" : "border-border text-text-muted"
++                }`}
++              >
++                {met ? "✓ " : ""}
++                {d} {n}/{targets[d]}
++              </span>
++            );
++          })}
++        </li>
++      )}
++
++      {section.problems.map((p) => {
++        const at = me.solved.get(p.titleSlug);
++        const difficulty = loaded.difficultyBySlug.get(p.titleSlug);
++        return (
++          <li key={p.id} className="flex items-center gap-3 px-4 py-2">
++            <span
++              className={`flex h-5 w-5 items-center justify-center border font-mono text-[11px] ${
++                at ? "border-legend/60 bg-legend-dim text-legend" : pastDue ? "border-bounty/50 text-bounty" : "border-border text-text-faint"
++              }`}
++            >
++              {at ? "✓" : pastDue ? "✗" : ""}
++            </span>
++            {difficulty && (
++              <span className={`border px-1.5 py-px font-mono text-[9px] font-bold tracking-widest uppercase ${DIFFICULTY_TAG_CLASSES[difficulty] ?? ""}`}>
++                {difficulty[0]}
++              </span>
++            )}
++            <a
++              href={leetcodeProblemUrl(p.titleSlug)}
++              target="_blank"
++              rel="noopener noreferrer"
++              className={`flex-1 font-mono text-xs underline-offset-2 hover:text-legend hover:underline ${at ? "text-text-faint line-through decoration-legend/50" : "text-text-primary"}`}
++            >
++              {slugToTitle(p.titleSlug)} ↗
++            </a>
++            <AutoBadge />
++          </li>
++        );
++      })}
++    </ul>
++  );
++}
++
++// Everyone's progress on one week: rows = to-do items, columns = people.
++function GroupGrid({
++  loaded,
++  section,
++  editing,
++}: {
++  loaded: LoadedPlan;
++  section: Section;
++  editing: boolean;
++}) {
++  const { members, plan, meta, difficultyBySlug } = loaded;
++  const { dueStr } = meta.get(section.id)!;
++  const targets = loaded.targetsOf(section);
++  const targetRows = DIFFICULTIES.filter((d) => targets[d] > 0);
++  const empty = section.tasks.length + targetRows.length + section.problems.length === 0;
++
++  if (empty)
++    return <p className="px-4 py-3 font-mono text-xs text-text-faint">Nothing on this week&apos;s list yet.</p>;
++  if (members.length === 0 && !editing)
++    return <p className="px-4 py-3 font-mono text-xs text-text-faint">No members yet — add them in edit mode.</p>;
++
++  return (
++    <div className="overflow-x-auto">
++      <table className="w-full border-collapse font-mono text-xs">
++        <thead>
++          <tr className="text-text-faint">
++            <th className="px-4 py-2 text-left text-[10px] font-normal tracking-widest uppercase">To do</th>
++            {members.map((m) => (
++              <th key={m.friend.id} title={m.friend.name} className="w-16 px-1 py-2 text-center text-[10px] font-normal">
++                <Link href={`/plans/${plan.id}?as=${m.friend.id}`} className="inline-block max-w-16 truncate align-bottom hover:text-legend">
++                  {m.friend.name}
++                </Link>
++              </th>
++            ))}
++            {editing && <th className="w-8" />}
++          </tr>
++        </thead>
++        <tbody>
++          {section.tasks.map((task) => (
++            <tr key={task.id} className="border-t border-border/60">
++              <td className="px-4 py-2 text-text-primary">
++                {task.title}
++                {task.target > 1 && <span className="ml-1.5 text-text-faint">×{task.target}</span>}
++              </td>
++              {members.map((m) => {
++                const count = m.sections.get(section.id)!.taskCounts.get(task.id) ?? 0;
++                return (
++                  <td key={m.friend.id} className="px-1 py-1.5">
++                    <div className="flex justify-center" title={`${m.friend.name}: ${count}/${task.target}`}>
++                      <TaskControl
++                        planId={plan.id}
++                        taskId={task.id}
++                        friendId={m.friend.id}
++                        count={count}
++                        target={task.target}
++                        overdue={!!dueStr && dueStr < m.today}
++                        compact
++                        label={`${task.title} for ${m.friend.name}`}
++                      />
++                    </div>
++                  </td>
++                );
++              })}
++              {editing && (
++                <td className="pr-3 text-right">
++                  <form action={removeTask.bind(null, plan.id, task.id)}>
++                    <button type="submit" aria-label={`Remove ${task.title}`} className="cursor-pointer text-text-faint hover:text-bounty">
++                      ×
++                    </button>
++                  </form>
++                </td>
++              )}
++            </tr>
++          ))}
++
++          {targetRows.map((d) => (
++            <tr key={d} className="border-t border-border/60">
++              <td className="px-4 py-2">
++                <span className="flex items-center gap-2 text-text-primary">
++                  LeetCode: {targets[d]} {d} <AutoBadge />
++                </span>
++              </td>
++              {members.map((m) => {
++                const n = m.sections.get(section.id)!.solvedInWeek[d];
++                const met = n >= targets[d];
++                const late = !met && !!dueStr && dueStr < m.today;
++                return (
++                  <td key={m.friend.id} className="px-1 py-2 text-center">
++                    <span className={`text-[11px] ${met ? "font-bold text-legend" : late ? "text-bounty" : "text-text-muted"}`}>
++                      {n}/{targets[d]}
++                    </span>
++                  </td>
++                );
++              })}
++              {editing && <td />}
++            </tr>
++          ))}
++
++          {section.problems.map((p) => {
++            const difficulty = difficultyBySlug.get(p.titleSlug);
++            return (
++              <tr key={p.id} className="border-t border-border/60">
++                <td className="px-4 py-2">
++                  <span className="flex items-center gap-2">
++                    {difficulty && (
++                      <span className={`shrink-0 border px-1.5 py-px text-[9px] font-bold tracking-widest uppercase ${DIFFICULTY_TAG_CLASSES[difficulty] ?? ""}`}>
++                        {difficulty[0]}
++                      </span>
++                    )}
++                    <a
++                      href={leetcodeProblemUrl(p.titleSlug)}
++                      target="_blank"
++                      rel="noopener noreferrer"
++                      className="truncate text-text-primary underline-offset-2 hover:text-legend hover:underline"
++                    >
++                      {slugToTitle(p.titleSlug)}
++                    </a>
++                    <AutoBadge />
++                  </span>
++                </td>
++                {members.map((m) => {
++                  const at = m.solved.get(p.titleSlug);
++                  const overdue = !at && !!dueStr && dueStr < m.today;
++                  return (
++                    <td
++                      key={m.friend.id}
++                      className="px-1 py-2 text-center"
++                      title={
++                        at
++                          ? `${m.friend.name} solved it ${at.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: m.tz })}`
++                          : `${m.friend.name}: ${overdue ? "overdue" : "not yet"}`
++                      }
++                    >
++                      {at ? <span className="text-legend">✓</span> : overdue ? <span className="text-bounty">✗</span> : <span className="text-text-faint">·</span>}
++                    </td>
++                  );
++                })}
++                {editing && (
++                  <td className="pr-3 text-right">
++                    <form action={removeProblem.bind(null, plan.id, p.id)}>
++                      <button type="submit" aria-label={`Remove ${slugToTitle(p.titleSlug)}`} className="cursor-pointer text-text-faint hover:text-bounty">
++                        ×
++                      </button>
++                    </form>
++                  </td>
++                )}
++              </tr>
++            );
++          })}
++
++          {members.length > 0 && (
++            <tr className="border-t border-border text-text-muted">
++              <td className="px-4 py-2 text-[10px] tracking-widest uppercase">Week done</td>
++              {members.map((m) => {
++                const s = m.sections.get(section.id)!;
++                const p = pct(s.done, s.total);
++                return (
++                  <td key={m.friend.id} className={`px-1 py-2 text-center text-[11px] ${p >= 100 ? "font-bold text-legend" : s.overdue ? "text-bounty" : ""}`}>
++                    {p}%
++                  </td>
++                );
++              })}
++              {editing && <td />}
++            </tr>
++          )}
++        </tbody>
++      </table>
++    </div>
++  );
++}
++
++function SectionFields({
++  startStr,
++  dueStr,
++  section,
++}: {
++  startStr?: string | null;
++  dueStr?: string | null;
++  section?: Section;
++}) {
++  return (
++    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 font-mono text-[10px] tracking-widest text-text-muted uppercase">
++      <label className="flex items-center gap-1.5">
++        from
++        <input type="date" name="startDate" defaultValue={startStr ?? ""} className={field} />
++      </label>
++      <label className="flex items-center gap-1.5">
++        due
++        <input type="date" name="dueDate" defaultValue={dueStr ?? ""} className={field} />
++      </label>
++      <span className="flex items-center gap-1.5">
++        leetcode
++        {(["Easy", "Medium", "Hard"] as const).map((d) => (
++          <label key={d} className="flex items-center gap-1 normal-case tracking-normal">
++            <input
++              type="number"
++              min={0}
++              max={200}
++              name={`target${d}`}
++              defaultValue={section ? section[`target${d}`] : 0}
++              aria-label={`${d} problems this week`}
++              className={`${field} w-14`}
++            />
++            {d[0]}
++          </label>
++        ))}
++      </span>
++      <input
++        name="notes"
++        defaultValue={section?.notes ?? ""}
++        placeholder="notes (optional)"
++        aria-label="Notes"
++        className={`${field} w-full normal-case tracking-normal`}
++      />
++    </div>
++  );
++}
++
++function SectionEditor({
++  planId,
++  section,
++  startStr,
++  dueStr,
++  first,
++  last,
++}: {
++  planId: string;
++  section: Section;
++  startStr: string | null;
++  dueStr: string | null;
++  first: boolean;
++  last: boolean;
++}) {
++  return (
++    <div className="flex flex-col gap-3 border-t border-border bg-bg/40 px-4 py-4">
++      <form action={updateSection.bind(null, planId, section.id)} className="flex flex-col gap-2">
++        <input name="title" defaultValue={section.title} required aria-label="Week title" className={field} />
++        <SectionFields startStr={section.startDate ? startStr : null} dueStr={dueStr} section={section} />
++        <button type="submit" className={`${smallButton} self-start`}>
++          save week
++        </button>
++      </form>
++      <form action={addTasks.bind(null, planId, section.id)} className="flex flex-col gap-2">
++        <textarea
++          name="tasks"
++          rows={2}
++          required
++          placeholder={"Add to-do items, one per line (\"Mock interview swaps x3\" makes a counter)"}
++          className={field}
++        />
++        <button type="submit" className={`${smallButton} self-start`}>
++          + add to-dos
++        </button>
++      </form>
++      <form action={addProblems.bind(null, planId, section.id)} className="flex flex-col gap-2">
++        <textarea
++          name="problems"
++          rows={2}
++          required
++          placeholder={"Add specific problems: LeetCode links, slugs or titles, one per line"}
++          className={field}
++        />
++        <button type="submit" className={`${smallButton} self-start`}>
++          + add problems
++        </button>
++      </form>
++      <div className="flex gap-2">
++        {!first && (
++          <form action={moveSection.bind(null, planId, section.id, -1)}>
++            <button type="submit" className={smallButton}>↑ move up</button>
++          </form>
++        )}
++        {!last && (
++          <form action={moveSection.bind(null, planId, section.id, 1)}>
++            <button type="submit" className={smallButton}>↓ move down</button>
++          </form>
++        )}
++        <form className="ml-auto" action={deleteSection.bind(null, planId, section.id)}>
++          <button type="submit" className={dangerButton}>delete week</button>
++        </form>
++      </div>
++    </div>
++  );
++}
+diff --git a/src/app/plans/page.tsx b/src/app/plans/page.tsx
+index 678e4c7..6487af0 100644
+--- a/src/app/plans/page.tsx
++++ b/src/app/plans/page.tsx
+@@ -1,34 +1,19 @@
+ import Link from "next/link";
+ import { prisma } from "@/lib/db";
+-import { createPlan } from "@/lib/plan-actions";
+-import { ProgressBar } from "@/components/ProgressBar";
+-import { GROUP_TIMEZONE } from "@/lib/scoring";
+-import { dayKeyToStr, formatDateLabel, todayInTimezone } from "@/lib/date";
++import { createPlan, createRspPlan } from "@/lib/plan-actions";
++import { loadPlan, pct, weekRangeLabel } from "@/lib/plans";
++import { WeekProgress } from "@/components/StudyTodo";
+ 
+ export const dynamic = "force-dynamic";
+ 
+ export default async function PlansPage() {
+-  const plans = await prisma.studyPlan.findMany({
++  const planIds = await prisma.studyPlan.findMany({
+     orderBy: { createdAt: "desc" },
+-    include: {
+-      sections: { orderBy: { position: "asc" }, include: { problems: true } },
+-      members: true,
+-    },
++    select: { id: true },
+   });
+-
+-  const allMemberIds = [...new Set(plans.flatMap((p) => p.members.map((m) => m.friendId)))];
+-  const allSlugs = [
+-    ...new Set(
+-      plans.flatMap((p) => p.sections.flatMap((s) => s.problems.map((x) => x.titleSlug))),
+-    ),
+-  ];
+-  const solved = await prisma.solvedProblem.findMany({
+-    where: { friendId: { in: allMemberIds }, titleSlug: { in: allSlugs } },
+-    select: { friendId: true, titleSlug: true },
+-  });
+-  const solvedKey = new Set(solved.map((s) => `${s.friendId}:${s.titleSlug}`));
+-  const today = todayInTimezone(GROUP_TIMEZONE);
+-
++  const plans = (await Promise.all(planIds.map((p) => loadPlan(p.id)))).filter(
++    (p) => p !== null,
++  );
+   return (
+     <main className="relative z-10 mx-auto w-full max-w-3xl flex-1 px-5 py-14 sm:py-20">
+       <Link
+@@ -48,8 +33,8 @@ export default async function PlansPage() {
+         className="rise-in mb-8 max-w-xl font-mono text-xs text-text-muted"
+         style={{ animationDelay: "80ms" }}
+       >
+-        Weekly problem lists (like RSP) with due dates. Progress ticks itself
+-        off from everyone&apos;s LeetCode — no check-ins.
++        Weekly to-do lists (like RSP). Tick tasks off as you go; LeetCode
++        targets and problems tick themselves from everyone&apos;s submissions.
+       </p>
+ 
+       {plans.length === 0 ? (
+@@ -58,18 +43,15 @@ export default async function PlansPage() {
+         </p>
+       ) : (
+         <ul className="mb-10 flex flex-col gap-2.5">
+-          {plans.map((plan, i) => {
+-            const slugs = [
+-              ...new Set(plan.sections.flatMap((s) => s.problems.map((p) => p.titleSlug))),
+-            ];
+-            const possible = slugs.length * plan.members.length;
+-            const done = plan.members.reduce(
+-              (n, m) => n + slugs.filter((s) => solvedKey.has(`${m.friendId}:${s}`)).length,
+-              0,
+-            );
+-            const nextDue = plan.sections.find(
+-              (s) => s.dueDate && dayKeyToStr(s.dueDate) >= today,
+-            );
++          {plans.map(({ plan, members, current, meta }, i) => {
++            const done = members.reduce((n, m) => n + m.overall.done, 0);
++            const total = members.reduce((n, m) => n + m.overall.total, 0);
++            const wkDone = current
++              ? members.reduce((n, m) => n + m.sections.get(current.id)!.done, 0)
++              : 0;
++            const wkTotal = current
++              ? members.reduce((n, m) => n + m.sections.get(current.id)!.total, 0)
++              : 0;
+             return (
+               <li
+                 key={plan.id}
+@@ -85,20 +67,21 @@ export default async function PlansPage() {
+                       {plan.name}
+                     </p>
+                     <p className="shrink-0 font-mono text-xs text-text-muted">
+-                      {possible ? Math.round((done / possible) * 100) : 0}%
++                      overall {pct(done, total)}%
+                     </p>
+                   </div>
+                   <p className="mt-0.5 font-mono text-xs text-text-faint">
+-                    {plan.members.length} member{plan.members.length === 1 ? "" : "s"} ·{" "}
+-                    {plan.sections.length} section{plan.sections.length === 1 ? "" : "s"} ·{" "}
+-                    {slugs.length} problem{slugs.length === 1 ? "" : "s"}
+-                    {nextDue && (
++                    {members.length} member{members.length === 1 ? "" : "s"} ·{" "}
++                    {plan.sections.length} week{plan.sections.length === 1 ? "" : "s"}
++                    {current && (
+                       <>
+-                        {" "}· next due: {nextDue.title} ({formatDateLabel(nextDue.dueDate!)})
++                        {" "}· now: {current.title} ({weekRangeLabel(meta.get(current.id)!)})
+                       </>
+                     )}
+                   </p>
+-                  <ProgressBar value={done} total={possible} className="mt-2.5" />
++                  {current && (
++                    <WeekProgress done={wkDone} total={wkTotal} className="mt-2.5" />
++                  )}
+                 </Link>
+               </li>
+             );
+@@ -106,13 +89,39 @@ export default async function PlansPage() {
+         </ul>
+       )}
+ 
++      <form
++        action={createRspPlan}
++        className="rise-in mb-4 flex flex-col gap-3 border border-legend/30 bg-surface p-5 sm:flex-row sm:items-center sm:justify-between"
++        style={{ animationDelay: "180ms" }}
++      >
++        <div>
++          <h2 className="font-display text-sm font-semibold tracking-[0.2em] text-legend uppercase">
++            RSP 2026–27 template
++          </h2>
++          <p className="mt-1 max-w-md font-mono text-xs text-text-muted">
++            14 weekly to-do lists, 20 Nov to 23 Feb: theory, LeetCode targets,
++            mock interviews, projects and promotion deadlines. Edit anything after.
++          </p>
++          <label className="mt-2 flex items-center gap-2 font-mono text-xs text-text-muted">
++            <input type="checkbox" name="addEveryone" defaultChecked className="accent-(--legend)" />
++            add everyone on the roster
++          </label>
++        </div>
++        <button
++          type="submit"
++          className="shrink-0 cursor-pointer border border-border-strong bg-legend-dim px-5 py-2 font-mono text-xs font-bold tracking-[0.2em] text-legend uppercase transition-all hover:shadow-[0_0_20px_rgba(93,255,160,0.25)]"
++        >
++          + create rsp plan
++        </button>
++      </form>
++
+       <form
+         action={createPlan}
+         className="rise-in flex flex-col gap-3 border border-border bg-surface p-5"
+         style={{ animationDelay: "200ms" }}
+       >
+         <h2 className="font-display text-sm font-semibold tracking-[0.2em] text-text-muted uppercase">
+-          New plan
++          New blank plan
+         </h2>
+         <input
+           name="name"
+diff --git a/src/components/ProgressBar.tsx b/src/components/ProgressBar.tsx
+deleted file mode 100644
+index f066664..0000000
+--- a/src/components/ProgressBar.tsx
++++ /dev/null
+@@ -1,25 +0,0 @@
+-export function ProgressBar({
+-  value,
+-  total,
+-  className = "",
+-}: {
+-  value: number;
+-  total: number;
+-  className?: string;
+-}) {
+-  const pct = total > 0 ? Math.round((value / total) * 100) : 0;
+-  return (
+-    <div
+-      role="progressbar"
+-      aria-valuenow={pct}
+-      aria-valuemin={0}
+-      aria-valuemax={100}
+-      className={`h-1.5 w-full overflow-hidden bg-white/5 ${className}`}
+-    >
+-      <div
+-        className={`h-full ${pct >= 100 ? "bg-legend" : "bg-legend/60"}`}
+-        style={{ width: `${pct}%` }}
+-      />
+-    </div>
+-  );
+-}
+diff --git a/src/components/StudyTodo.tsx b/src/components/StudyTodo.tsx
+new file mode 100644
+index 0000000..8ee54d7
+--- /dev/null
++++ b/src/components/StudyTodo.tsx
+@@ -0,0 +1,133 @@
++import { setTaskCount } from "@/lib/plan-actions";
++
++// A to-do item's control for one person. Checkbox tasks toggle; counters
++// (target > 1) step up and down. Server-action forms, so no client JS needed.
++export function TaskControl({
++  planId,
++  taskId,
++  friendId,
++  count,
++  target,
++  overdue = false,
++  compact = false,
++  label,
++}: {
++  planId: string;
++  taskId: string;
++  friendId: string;
++  count: number;
++  target: number;
++  overdue?: boolean;
++  compact?: boolean;
++  label?: string;
++}) {
++  const done = count >= target;
++  const tone = done
++    ? "border-legend/60 bg-legend-dim text-legend"
++    : overdue
++      ? "border-bounty/50 text-bounty"
++      : "border-border-strong text-text-faint hover:text-legend";
++
++  if (target <= 1) {
++    return (
++      <form action={setTaskCount.bind(null, planId, taskId, friendId, done ? 0 : 1)}>
++        <button
++          type="submit"
++          aria-pressed={done}
++          aria-label={label ? `${done ? "Untick" : "Tick"} ${label}` : done ? "Untick" : "Tick"}
++          className={`flex h-5 w-5 cursor-pointer items-center justify-center border font-mono text-[11px] leading-none transition-colors ${tone}`}
++        >
++          {done ? "✓" : overdue && compact ? "✗" : ""}
++        </button>
++      </form>
++    );
++  }
++
++  if (compact) {
++    // Grid cell: click to add one; at the target, click to reset.
++    return (
++      <form
++        action={setTaskCount.bind(null, planId, taskId, friendId, done ? 0 : count + 1)}
++      >
++        <button
++          type="submit"
++          title={done ? "Done — click to reset" : "Add one"}
++          className={`cursor-pointer border px-1.5 py-0.5 font-mono text-[10px] font-bold transition-colors ${tone}`}
++        >
++          {count}/{target}
++        </button>
++      </form>
++    );
++  }
++
++  return (
++    <span className="flex items-center gap-1">
++      <form action={setTaskCount.bind(null, planId, taskId, friendId, count - 1)}>
++        <button
++          type="submit"
++          disabled={count === 0}
++          aria-label="One less"
++          className="flex h-5 w-5 cursor-pointer items-center justify-center border border-border font-mono text-xs text-text-muted hover:text-legend disabled:cursor-default disabled:opacity-30"
++        >
++          −
++        </button>
++      </form>
++      <span
++        className={`min-w-10 border px-1.5 py-0.5 text-center font-mono text-[11px] font-bold ${tone}`}
++      >
++        {count}/{target}
++      </span>
++      <form action={setTaskCount.bind(null, planId, taskId, friendId, count + 1)}>
++        <button
++          type="submit"
++          disabled={done}
++          aria-label="One more"
++          className="flex h-5 w-5 cursor-pointer items-center justify-center border border-border font-mono text-xs text-text-muted hover:text-legend disabled:cursor-default disabled:opacity-30"
++        >
++          +
++        </button>
++      </form>
++    </span>
++  );
++}
++
++export function AutoBadge() {
++  return (
++    <span
++      title="Ticks itself from LeetCode on each sync"
++      className="border border-border px-1 py-px font-mono text-[8px] tracking-widest text-text-faint uppercase"
++    >
++      auto
++    </span>
++  );
++}
++
++// "Week bar + 7/9 · 78%"
++export function WeekProgress({
++  done,
++  total,
++  className = "",
++}: {
++  done: number;
++  total: number;
++  className?: string;
++}) {
++  const p = total > 0 ? Math.round((done / total) * 100) : 0;
++  return (
++    <div className={`flex items-center gap-2 ${className}`}>
++      <div className="h-1.5 flex-1 overflow-hidden bg-white/5">
++        <div
++          className={`h-full ${p >= 100 ? "bg-legend" : p > 0 ? "bg-legend/60" : ""}`}
++          style={{ width: `${p}%` }}
++        />
++      </div>
++      <span
++        className={`w-9 shrink-0 text-right font-mono text-[11px] ${
++          p >= 100 ? "font-bold text-legend" : "text-text-muted"
++        }`}
++      >
++        {p}%
++      </span>
++    </div>
++  );
++}
+diff --git a/src/lib/notify.ts b/src/lib/notify.ts
+index 0a83fa9..c955706 100644
+--- a/src/lib/notify.ts
++++ b/src/lib/notify.ts
+@@ -15,6 +15,7 @@ import {
+   type FriendSync,
+ } from "./scoring";
+ import { DEBT_PER_MISSED_DAY, DAILY_GOAL_POINTS } from "./leetcode";
++import { loadPlan, pct } from "./plans";
+ 
+ interface DailyOutcome {
+   friend: string;
+@@ -191,64 +192,56 @@ export async function notifyRemindersIfNeeded(
+   if (message) await postToWebhooks(message);
+ }
+ 
+-// Study plans: for any section due today or tomorrow (group time), post who
+-// still has problems left. Once per section per day.
++// Study plans: for any week due today or tomorrow (group time), post each
++// member's to-do progress and tag whoever isn't done. Once per week per day.
+ export async function notifyStudyDeadlinesIfNeeded(): Promise<void> {
+   if (!webhooksConfigured()) return;
+   const today = todayInTimezone(GROUP_TIMEZONE);
+   const tomorrow = addDays(today, 1);
+ 
+-  const sections = await prisma.studySection.findMany({
++  const due = await prisma.studySection.findMany({
+     where: { dueDate: { in: [dayKey(today), dayKey(tomorrow)] } },
+-    include: {
+-      problems: true,
+-      plan: { include: { members: { include: { friend: true } } } },
+-    },
++    select: { id: true, planId: true },
+   });
+-
+-  for (const section of sections) {
+-    const slugs = section.problems.map((p) => p.titleSlug);
+-    const members = section.plan.members.map((m) => m.friend);
+-    if (slugs.length === 0 || members.length === 0) continue;
+-
+-    const solved = await prisma.solvedProblem.findMany({
+-      where: {
+-        friendId: { in: members.map((m) => m.id) },
+-        titleSlug: { in: slugs },
+-      },
+-    });
+-    const countBy = new Map<string, number>();
+-    for (const s of solved)
+-      countBy.set(s.friendId, (countBy.get(s.friendId) ?? 0) + 1);
+-
+-    const lagging = members.filter((m) => (countBy.get(m.id) ?? 0) < slugs.length);
+-    if (lagging.length === 0) continue;
+-    if (!(await claim(today, `plan-due:${section.id}`))) continue;
+-
+-    const dueStr = dayKeyToStr(section.dueDate!);
+-    const when = dueStr === today ? "due **today**" : "due tomorrow";
+-    const lines = members
+-      .map((m) => {
+-        const n = countBy.get(m.id) ?? 0;
+-        return n >= slugs.length
+-          ? `✅ ${m.name}  ${n}/${slugs.length}`
+-          : `📖 ${m.name}  ${n}/${slugs.length}`;
+-      })
+-      .join("\n");
+-    const mentions = lagging
+-      .map((m) => m.discordId)
+-      .filter((id): id is string => Boolean(id))
+-      .map((id) => `<@${id}>`)
+-      .join(" ");
+-
+-    await postToWebhooks(
+-      [
+-        `### 📚 ${section.plan.name} — ${section.title} is ${when} (${formatDateLabel(section.dueDate!)})`,
+-        lines,
+-        mentions,
+-      ]
+-        .filter(Boolean)
+-        .join("\n"),
+-    );
++  const planIds = [...new Set(due.map((d) => d.planId))];
++
++  for (const planId of planIds) {
++    const loaded = await loadPlan(planId);
++    if (!loaded) continue;
++    for (const section of loaded.plan.sections) {
++      if (!due.some((d) => d.id === section.id)) continue;
++      const rows = loaded.members.map((m) => ({
++        friend: m.friend,
++        progress: m.sections.get(section.id)!,
++      }));
++      if (rows.length === 0 || rows[0].progress.total === 0) continue;
++      const lagging = rows.filter((r) => r.progress.done < r.progress.total);
++      if (lagging.length === 0) continue;
++      if (!(await claim(today, `plan-due:${section.id}`))) continue;
++
++      const dueStr = dayKeyToStr(section.dueDate!);
++      const when = dueStr === today ? "due **today**" : "due tomorrow";
++      const lines = rows
++        .map(({ friend, progress }) => {
++          const p = pct(progress.done, progress.total);
++          return `${p >= 100 ? "✅" : "📖"} ${friend.name}  ${p}%`;
++        })
++        .join("\n");
++      const mentions = lagging
++        .map((r) => r.friend.discordId)
++        .filter((id): id is string => Boolean(id))
++        .map((id) => `<@${id}>`)
++        .join(" ");
++
++      await postToWebhooks(
++        [
++          `### 📚 ${loaded.plan.name} — ${section.title} is ${when} (${formatDateLabel(section.dueDate!)})`,
++          lines,
++          mentions,
++        ]
++          .filter(Boolean)
++          .join("\n"),
++      );
++    }
+   }
+ }
+diff --git a/src/lib/plan-actions.ts b/src/lib/plan-actions.ts
+index 5ec3fd9..2689191 100644
+--- a/src/lib/plan-actions.ts
++++ b/src/lib/plan-actions.ts
+@@ -6,6 +6,11 @@ import { prisma } from "./db";
+ import { dayKey, isDateStr } from "./date";
+ import { difficultiesFor } from "./scoring";
+ import { parseProblemSlugs } from "./plans";
++import {
++  RSP_TEMPLATE,
++  RSP_TEMPLATE_DESCRIPTION,
++  RSP_TEMPLATE_NAME,
++} from "./rsp-template";
+ 
+ function text(formData: FormData, key: string, max = 2000): string {
+   return String(formData.get(key) ?? "").trim().slice(0, max);
+@@ -70,9 +75,53 @@ export async function setPlanMembers(planId: string, formData: FormData) {
+   refresh(planId);
+ }
+ 
+-function readDue(formData: FormData): Date | null {
+-  const due = text(formData, "dueDate", 10);
+-  return isDateStr(due) ? dayKey(due) : null;
++function readDate(formData: FormData, key: string): Date | null {
++  const value = text(formData, key, 10);
++  return isDateStr(value) ? dayKey(value) : null;
++}
++
++function readCount(formData: FormData, key: string, max = 200): number {
++  const n = Math.floor(Number(formData.get(key) ?? 0));
++  return Number.isFinite(n) ? Math.min(Math.max(n, 0), max) : 0;
++}
++
++function readSectionFields(formData: FormData) {
++  return {
++    notes: text(formData, "notes") || null,
++    startDate: readDate(formData, "startDate"),
++    dueDate: readDate(formData, "dueDate"),
++    targetEasy: readCount(formData, "targetEasy"),
++    targetMedium: readCount(formData, "targetMedium"),
++    targetHard: readCount(formData, "targetHard"),
++  };
++}
++
++function parseTaskLines(pasted: string) {
++  // One task per line; "Mock interview swaps x3" makes a counter of 3.
++  return pasted
++    .split(/\r?\n/)
++    .map((l) => l.replace(/^\s*(?:[-*•]|\[ ?\])\s*/, "").trim())
++    .filter(Boolean)
++    .slice(0, 50)
++    .map((line) => {
++      const m = line.match(/^(.*?)\s*[x×]\s*(\d{1,3})$/i);
++      return m && Number(m[2]) > 1
++        ? { title: m[1].slice(0, 160), target: Number(m[2]) }
++        : { title: line.slice(0, 160), target: 1 };
++    });
++}
++
++async function insertTasks(sectionId: string, pasted: string) {
++  const tasks = parseTaskLines(pasted);
++  if (tasks.length === 0) return;
++  const last = await prisma.studyTask.findFirst({
++    where: { sectionId },
++    orderBy: { position: "desc" },
++  });
++  const start = (last?.position ?? -1) + 1;
++  await prisma.studyTask.createMany({
++    data: tasks.map((t, i) => ({ sectionId, ...t, position: start + i })),
++  });
+ }
+ 
+ export async function addSection(planId: string, formData: FormData) {
+@@ -86,11 +135,11 @@ export async function addSection(planId: string, formData: FormData) {
+     data: {
+       planId,
+       title,
+-      notes: text(formData, "notes") || null,
+-      dueDate: readDue(formData),
++      ...readSectionFields(formData),
+       position: (last?.position ?? -1) + 1,
+     },
+   });
++  await insertTasks(section.id, text(formData, "tasks", 20000));
+   const problems = text(formData, "problems", 20000);
+   if (problems) await insertProblems(planId, section.id, problems);
+   refresh(planId);
+@@ -105,11 +154,7 @@ export async function updateSection(
+   if (!title) backToPlan(planId, "Section needs a title.");
+   await prisma.studySection.update({
+     where: { id: sectionId },
+-    data: {
+-      title,
+-      notes: text(formData, "notes") || null,
+-      dueDate: readDue(formData),
+-    },
++    data: { title, ...readSectionFields(formData) },
+   });
+   refresh(planId);
+ }
+@@ -195,3 +240,77 @@ export async function removeProblem(planId: string, problemId: string) {
+   await prisma.studyProblem.delete({ where: { id: problemId } });
+   refresh(planId);
+ }
++
++export async function addTasks(
++  planId: string,
++  sectionId: string,
++  formData: FormData,
++) {
++  await insertTasks(sectionId, text(formData, "tasks", 20000));
++  refresh(planId);
++}
++
++export async function removeTask(planId: string, taskId: string) {
++  await prisma.studyTask.delete({ where: { id: taskId } });
++  refresh(planId);
++}
++
++// Sets how much of a task someone has done (0 = not done). Checkbox tasks
++// toggle between 0 and 1; counters step up and down.
++export async function setTaskCount(
++  planId: string,
++  taskId: string,
++  friendId: string,
++  count: number,
++) {
++  const task = await prisma.studyTask.findUnique({ where: { id: taskId } });
++  if (!task) return;
++  const value = Math.min(Math.max(Math.floor(count), 0), task.target);
++  if (value === 0) {
++    await prisma.studyTaskProgress.deleteMany({ where: { taskId, friendId } });
++  } else {
++    await prisma.studyTaskProgress.upsert({
++      where: { taskId_friendId: { taskId, friendId } },
++      update: { count: value },
++      create: { taskId, friendId, count: value },
++    });
++  }
++  refresh(planId);
++  revalidatePath("/");
++}
++
++export async function createRspPlan(formData: FormData) {
++  const plan = await prisma.studyPlan.create({
++    data: { name: RSP_TEMPLATE_NAME, description: RSP_TEMPLATE_DESCRIPTION },
++  });
++  for (const [position, week] of RSP_TEMPLATE.entries()) {
++    await prisma.studySection.create({
++      data: {
++        planId: plan.id,
++        position,
++        title: week.title,
++        notes: week.notes ?? null,
++        startDate: dayKey(week.start),
++        dueDate: dayKey(week.due),
++        targetEasy: week.easy,
++        targetMedium: week.medium,
++        targetHard: week.hard,
++        tasks: {
++          create: week.tasks.map((t, i) => ({
++            title: t.title,
++            target: t.target ?? 1,
++            position: i,
++          })),
++        },
++      },
++    });
++  }
++  if (formData.get("addEveryone") === "on") {
++    const friends = await prisma.friend.findMany({ select: { id: true } });
++    await prisma.studyPlanMember.createMany({
++      data: friends.map((f) => ({ planId: plan.id, friendId: f.id })),
++    });
++  }
++  refresh(plan.id);
++  redirect(`/plans/${plan.id}`);
++}
+diff --git a/src/lib/plans.ts b/src/lib/plans.ts
+index faaffed..0aba9a1 100644
+--- a/src/lib/plans.ts
++++ b/src/lib/plans.ts
+@@ -1,6 +1,12 @@
+ import { prisma } from "./db";
+-import { dayKeyToStr } from "./date";
+-import { friendToday } from "./scoring";
++import {
++  addDays,
++  dayKey,
++  dayKeyToStr,
++  todayInTimezone,
++  zonedMidnightUtc,
++} from "./date";
++import { GROUP_TIMEZONE, friendTimezone, friendToday } from "./scoring";
+ 
+ // Accepts anything people paste, one problem per line: problem URLs (with
+ // /description/, query strings, etc.), bare slugs (comma-separated is fine),
+@@ -32,13 +38,45 @@ export function parseProblemSlugs(text: string): string[] {
+   return [...new Set(slugs.map((s) => s.toLowerCase()).filter(Boolean))];
+ }
+ 
++type Difficulty = "Easy" | "Medium" | "Hard";
++export const DIFFICULTIES: Difficulty[] = ["Easy", "Medium", "Hard"];
++
++export interface SectionMeta {
++  startStr: string | null;
++  dueStr: string | null;
++  status: "past" | "current" | "upcoming" | "undated";
++}
++
++export interface MemberSectionProgress {
++  done: number; // items done; partial counters/targets count fractionally
++  total: number; // items in the section's to-do list
++  taskCounts: Map<string, number>; // taskId -> count ticked
++  solvedInWeek: Record<Difficulty, number>; // new problems solved in the window
++  overdue: boolean;
++}
++
++export function pct(done: number, total: number): number {
++  return total > 0 ? Math.round((done / total) * 100) : 0;
++}
++
++function sectionTargets(s: {
++  targetEasy: number;
++  targetMedium: number;
++  targetHard: number;
++}): Record<Difficulty, number> {
++  return { Easy: s.targetEasy, Medium: s.targetMedium, Hard: s.targetHard };
++}
++
+ export async function loadPlan(planId: string) {
+   const plan = await prisma.studyPlan.findUnique({
+     where: { id: planId },
+     include: {
+       sections: {
+         orderBy: { position: "asc" },
+-        include: { problems: { orderBy: { position: "asc" } } },
++        include: {
++          problems: { orderBy: { position: "asc" } },
++          tasks: { orderBy: { position: "asc" }, include: { progress: true } },
++        },
+       },
+       members: {
+         include: { friend: true },
+@@ -48,47 +86,185 @@ export async function loadPlan(planId: string) {
+   });
+   if (!plan) return null;
+ 
++  const groupToday = todayInTimezone(GROUP_TIMEZONE);
+   const slugs = [
+     ...new Set(plan.sections.flatMap((s) => s.problems.map((p) => p.titleSlug))),
+   ];
+   const memberIds = plan.members.map((m) => m.friendId);
+ 
+-  const [solvedRows, difficulties] = await Promise.all([
++  // Each section's window. No start date = the 7 days ending on the due date.
++  const meta = new Map<string, SectionMeta>();
++  for (const s of plan.sections) {
++    const dueStr = s.dueDate ? dayKeyToStr(s.dueDate) : null;
++    const startStr = s.startDate
++      ? dayKeyToStr(s.startDate)
++      : dueStr
++        ? addDays(dueStr, -6)
++        : null;
++    const status: SectionMeta["status"] = !dueStr
++      ? "undated"
++      : dueStr < groupToday
++        ? "past"
++        : startStr && startStr > groupToday
++          ? "upcoming"
++          : "current";
++    meta.set(s.id, { startStr, dueStr, status });
++  }
++  const current =
++    plan.sections.find((s) => meta.get(s.id)!.status === "current") ??
++    plan.sections.find((s) => meta.get(s.id)!.status === "upcoming") ??
++    plan.sections.at(-1) ??
++    null;
++
++  // Problems solved inside any section window (padded a day either side for
++  // timezones), for the weekly LeetCode targets.
++  const starts = [...meta.values()].map((m) => m.startStr).filter(Boolean) as string[];
++  const dues = [...meta.values()].map((m) => m.dueStr).filter(Boolean) as string[];
++  const hasTargets = plan.sections.some(
++    (s) => s.targetEasy + s.targetMedium + s.targetHard > 0,
++  );
++  const [planSolves, windowSolves] = await Promise.all([
+     prisma.solvedProblem.findMany({
+       where: { friendId: { in: memberIds }, titleSlug: { in: slugs } },
+     }),
+-    prisma.problemCache.findMany({ where: { titleSlug: { in: slugs } } }),
++    hasTargets && starts.length && dues.length
++      ? prisma.solvedProblem.findMany({
++          where: {
++            friendId: { in: memberIds },
++            firstAcceptedAt: {
++              gte: dayKey(addDays(starts.sort()[0], -1)),
++              lt: dayKey(addDays(dues.sort().at(-1)!, 2)),
++            },
++          },
++        })
++      : Promise.resolve([]),
+   ]);
+ 
+-  // friendId -> slug -> first accepted
+-  const solved = new Map<string, Map<string, Date>>();
+-  for (const row of solvedRows) {
+-    if (!solved.has(row.friendId)) solved.set(row.friendId, new Map());
+-    solved.get(row.friendId)!.set(row.titleSlug, row.firstAcceptedAt);
+-  }
++  const difficulties = await prisma.problemCache.findMany({
++    where: {
++      titleSlug: { in: [...new Set([...slugs, ...windowSolves.map((s) => s.titleSlug)])] },
++    },
++  });
+   const difficultyBySlug = new Map(
+     difficulties.map((d) => [d.titleSlug, d.difficulty]),
+   );
+ 
+   const members = plan.members.map(({ friend }) => {
+-    const mine = solved.get(friend.id) ?? new Map<string, Date>();
++    const tz = friendTimezone(friend);
+     const today = friendToday(friend);
+-    const solvedCount = slugs.filter((s) => mine.has(s)).length;
+-    // Next up: first unsolved problem in plan order.
++    const solved = new Map<string, Date>();
++    for (const row of planSolves)
++      if (row.friendId === friend.id) solved.set(row.titleSlug, row.firstAcceptedAt);
++    const mySolves = windowSolves.filter((r) => r.friendId === friend.id);
++
++    const sections = new Map<string, MemberSectionProgress>();
++    let overallDone = 0;
++    let overallTotal = 0;
++    let overdueWeeks = 0;
++    for (const section of plan.sections) {
++      const { startStr, dueStr } = meta.get(section.id)!;
++      const solvedInWeek: Record<Difficulty, number> = { Easy: 0, Medium: 0, Hard: 0 };
++      if (startStr && dueStr) {
++        const from = zonedMidnightUtc(startStr, tz).getTime();
++        const to = zonedMidnightUtc(addDays(dueStr, 1), tz).getTime();
++        for (const r of mySolves) {
++          const t = r.firstAcceptedAt.getTime();
++          const d = difficultyBySlug.get(r.titleSlug) as Difficulty | undefined;
++          if (t >= from && t < to && d) solvedInWeek[d]++;
++        }
++      }
++
++      let done = 0;
++      let total = 0;
++      const taskCounts = new Map<string, number>();
++      for (const task of section.tasks) {
++        const count = task.progress.find((p) => p.friendId === friend.id)?.count ?? 0;
++        taskCounts.set(task.id, count);
++        done += Math.min(count, task.target) / task.target;
++        total++;
++      }
++      const targets = sectionTargets(section);
++      for (const d of DIFFICULTIES) {
++        if (targets[d] <= 0) continue;
++        done += Math.min(solvedInWeek[d], targets[d]) / targets[d];
++        total++;
++      }
++      for (const p of section.problems) {
++        if (solved.has(p.titleSlug)) done++;
++        total++;
++      }
++
++      const overdue = !!dueStr && dueStr < today && done < total;
++      if (overdue) overdueWeeks++;
++      sections.set(section.id, { done, total, taskCounts, solvedInWeek, overdue });
++      overallDone += done;
++      overallTotal += total;
++    }
++
++    const solvedCount = slugs.filter((s) => solved.has(s)).length;
+     let nextUp: string | null = null;
+-    let overdue = 0;
+     for (const section of plan.sections) {
+-      const due = section.dueDate ? dayKeyToStr(section.dueDate) : null;
+       for (const p of section.problems) {
+-        if (mine.has(p.titleSlug)) continue;
+-        nextUp ??= p.titleSlug;
+-        if (due && due < today) overdue++;
++        if (!solved.has(p.titleSlug)) {
++          nextUp ??= p.titleSlug;
++        }
+       }
+     }
+-    return { friend, today, solved: mine, solvedCount, nextUp, overdue };
++
++    return {
++      friend,
++      tz,
++      today,
++      solved,
++      solvedCount,
++      nextUp,
++      sections,
++      overall: { done: overallDone, total: overallTotal },
++      overdueWeeks,
++    };
+   });
+ 
+-  return { plan, slugs, members, difficultyBySlug };
++  return {
++    plan,
++    slugs,
++    members,
++    difficultyBySlug,
++    meta,
++    current,
++    targetsOf: sectionTargets,
++  };
+ }
+ 
+ export type LoadedPlan = NonNullable<Awaited<ReturnType<typeof loadPlan>>>;
++export type PlanMember = LoadedPlan["members"][number];
++
++const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
++
++function shortDay(dateStr: string): string {
++  return `${SHORT_MONTHS[Number(dateStr.slice(5, 7)) - 1]} ${Number(dateStr.slice(8))}`;
++}
++
++// "Nov 30 – Dec 6"
++export function weekRangeLabel(meta: SectionMeta): string {
++  if (meta.startStr && meta.dueStr)
++    return meta.startStr === meta.dueStr
++      ? shortDay(meta.dueStr)
++      : `${shortDay(meta.startStr)} – ${shortDay(meta.dueStr)}`;
++  return meta.dueStr ? `due ${shortDay(meta.dueStr)}` : "no dates";
++}
++
++export function dueLabel(
++  dueStr: string,
++  today: string,
++): { text: string; className: string } {
++  const diff = Math.round(
++    (dayKey(dueStr).getTime() - dayKey(today).getTime()) / 86_400_000,
++  );
++  if (diff < 0) return { text: "past due", className: "text-text-faint" };
++  if (diff === 0) return { text: "due today", className: "text-bounty" };
++  if (diff === 1) return { text: "due tomorrow", className: "text-pending" };
++  return {
++    text: `due in ${diff} days`,
++    className: diff <= 3 ? "text-pending" : "text-text-muted",
++  };
++}
+diff --git a/src/lib/rsp-template.ts b/src/lib/rsp-template.ts
+new file mode 100644
+index 0000000..31128d9
+--- /dev/null
++++ b/src/lib/rsp-template.ts
+@@ -0,0 +1,257 @@
++// RSP (Ravi's Study Program) 2026–27 as weekly to-do lists, following the
++// "Leetcode Legends × RSP — Week-by-Week Plan" doc. Weeks run Monday–Sunday;
++// promotion deadlines are Tue 5 Jan (Novice), Tue 9 Feb (Intermediate) and
++// Tue 23 Feb (Advanced / end of program).
++
++export interface TemplateTask {
++  title: string;
++  target?: number; // > 1 = a counter
++}
++
++export interface TemplateWeek {
++  title: string;
++  start: string;
++  due: string;
++  notes?: string;
++  easy: number;
++  medium: number;
++  hard: number;
++  tasks: TemplateTask[];
++}
++
++const MONDAY_UPDATE: TemplateTask = {
++  title: "Monday update posted (spreadsheet + #monday-update)",
++};
++const MOCKS: TemplateTask = { title: "Mock interview swaps", target: 3 };
++
++export const RSP_TEMPLATE_NAME = "RSP 2026–27";
++export const RSP_TEMPLATE_DESCRIPTION =
++  "Ravi's Study Program as weekly to-do lists. Tick tasks as you finish them; LeetCode targets and problems tick themselves. Every day still needs 3+ Legends points. Novice by Tue 5 Jan, Intermediate by Tue 9 Feb, Advanced by Tue 23 Feb.";
++
++export const RSP_TEMPLATE: TemplateWeek[] = [
++  {
++    title: "Week 1 — Kick-off and CTCI",
++    start: "2026-11-20",
++    due: "2026-11-29",
++    notes: "LeetCode on arrays, strings and hashing only.",
++    easy: 10,
++    medium: 10,
++    hard: 0,
++    tasks: [
++      { title: "Watch Ravi's talk: A Step by Step Guide to Passing Big Tech Interviews" },
++      { title: "Watch the RSP Information Session" },
++      { title: "CTCI: read the first ~86 pages" },
++      { title: "CTCI: memorise the algorithms and data structures table" },
++      { title: "CTCI: fill in the behavioural table (p. 32)" },
++      { title: "ADM ch. 1–2 (3rd ed: 1–3)" },
++      { title: "Create a GitHub account" },
++      { title: "Create a LinkedIn account" },
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 2 — ADM, lists and trees",
++    start: "2026-11-30",
++    due: "2026-12-06",
++    notes: "LeetCode only on topics you've already read.",
++    easy: 7,
++    medium: 7,
++    hard: 0,
++    tasks: [
++      { title: "ADM ch. 3–5 (3rd ed: 4–7)" },
++      { title: "Implement a linked list" },
++      { title: "Implement a binary tree" },
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 3 — Graphs",
++    start: "2026-12-07",
++    due: "2026-12-13",
++    notes: "Weekdays 1 Easy + 1 Medium, weekends 1 Hard a day.",
++    easy: 5,
++    medium: 5,
++    hard: 2,
++    tasks: [
++      { title: "ADM ch. 6–8 (3rd ed: 8–10)" },
++      { title: "Implement a graph with an adjacency list" },
++      { title: "Implement DFS (recursive)" },
++      { title: "Implement BFS (while loop)" },
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 4 — Finish ADM, fill the gaps",
++    start: "2026-12-14",
++    due: "2026-12-20",
++    notes: "Gaps come from the data structure table on p. 61 of CTCI.",
++    easy: 5,
++    medium: 5,
++    hard: 2,
++    tasks: [
++      { title: "ADM ch. 9–10 (3rd ed: 11–13)" },
++      { title: "Union-find" },
++      { title: "Vector amortised time" },
++      { title: "Dijkstra's shortest path" },
++      { title: "Bellman-Ford" },
++      { title: "Quick select" },
++      { title: "Minimum spanning tree" },
++      { title: "Balanced BSTs (AVL, red-black)" },
++      { title: "Tries" },
++      { title: "Bit manipulation" },
++      { title: "Singleton and factory design patterns" },
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 5 — Wrap up theory",
++    start: "2026-12-21",
++    due: "2026-12-27",
++    notes: "Optional break starts Thu 24 Dec — keep light 1 Easy + 1 Medium days.",
++    easy: 7,
++    medium: 7,
++    hard: 0,
++    tasks: [
++      { title: "CTCI: read all interview-question introductions" },
++      { title: "Draft your resume" },
++      { title: "Book the Novice promotion call" },
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 6 — Break and catch-up",
++    start: "2026-12-28",
++    due: "2027-01-03",
++    notes: "Break until Fri 1 Jan.",
++    easy: 5,
++    medium: 5,
++    hard: 2,
++    tasks: [
++      { title: "Catch up on any unfinished theory" },
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 7 — Novice, start mocks",
++    start: "2027-01-04",
++    due: "2027-01-10",
++    notes: "Novice deadline Tue 5 Jan. From now: 2 Mediums or 1 Hard a day.",
++    easy: 0,
++    medium: 8,
++    hard: 3,
++    tasks: [
++      { title: "Promoted to Novice (by Tue 5 Jan)" },
++      { title: "Pick a personal project" },
++      { title: "Behavioural table filled in (dot points)" },
++      MOCKS,
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 8 — Build the project",
++    start: "2027-01-11",
++    due: "2027-01-17",
++    easy: 0,
++    medium: 8,
++    hard: 3,
++    tasks: [
++      { title: "Work on the personal project" },
++      { title: "LinkedIn: photo, cover picture, About section" },
++      MOCKS,
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 9 — Project and GitHub",
++    start: "2027-01-18",
++    due: "2027-01-24",
++    easy: 0,
++    medium: 8,
++    hard: 3,
++    tasks: [
++      { title: "Work on the personal project" },
++      { title: "All uni assignment code on GitHub" },
++      { title: "All project code on GitHub" },
++      { title: "LinkedIn: work experience, volunteering, skills" },
++      MOCKS,
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 10 — Finish project 1 and resume",
++    start: "2027-01-25",
++    due: "2027-01-31",
++    easy: 0,
++    medium: 8,
++    hard: 3,
++    tasks: [
++      { title: "Finish project 1" },
++      { title: "Finish your resume" },
++      { title: "LinkedIn: projects + a photo of you programming in Featured" },
++      { title: "Ask someone for a LinkedIn recommendation" },
++      MOCKS,
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 11 — Book Intermediate",
++    start: "2027-02-01",
++    due: "2027-02-07",
++    notes: "LeetCode counts should be met — spend problems on weak patterns.",
++    easy: 0,
++    medium: 8,
++    hard: 3,
++    tasks: [
++      { title: "Check the Intermediate list and book the promotion call" },
++      { title: "Start project 2 (or work experience)" },
++      { title: "Enter a coding competition" },
++      { title: "Sign up for community involvement" },
++      MOCKS,
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 12 — Intermediate and portfolio",
++    start: "2027-02-08",
++    due: "2027-02-14",
++    notes: "Intermediate deadline Tue 9 Feb.",
++    easy: 0,
++    medium: 0,
++    hard: 0,
++    tasks: [
++      { title: "Promoted to Intermediate (by Tue 9 Feb)" },
++      { title: "Portfolio website from a template, on GitHub Pages" },
++      { title: "Draft a general FAAMG cover letter" },
++      MOCKS,
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 13 — Advanced checklist",
++    start: "2027-02-15",
++    due: "2027-02-21",
++    easy: 0,
++    medium: 0,
++    hard: 0,
++    tasks: [
++      { title: "Finish project 2 and push it to GitHub" },
++      { title: "Update resume and LinkedIn" },
++      { title: "Finish the cover letter" },
++      { title: "Coding competition done" },
++      { title: "Proof of community involvement", target: 3 },
++      { title: "Book the Advanced promotion call" },
++      MOCKS,
++      MONDAY_UPDATE,
++    ],
++  },
++  {
++    title: "Week 14 — Advanced",
++    start: "2027-02-22",
++    due: "2027-02-23",
++    notes: "Program ends Tue 23 Feb. BBQ Park Party Thu 25 Feb for finishers.",
++    easy: 0,
++    medium: 0,
++    hard: 0,
++    tasks: [{ title: "Promoted to Advanced (by Tue 23 Feb)" }, MONDAY_UPDATE],
++  },
++];

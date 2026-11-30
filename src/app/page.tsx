@@ -15,6 +15,8 @@ import { DAILY_GOAL_POINTS, DEBT_PER_MISSED_DAY } from "@/lib/leetcode";
 import { triggerSyncNow } from "@/lib/actions";
 import { StreakFlame } from "@/components/StreakFlame";
 import { Countdown } from "@/components/Countdown";
+import { WeekProgress } from "@/components/StudyTodo";
+import { dueLabel, loadPlan, pct, weekRangeLabel } from "@/lib/plans";
 
 export const dynamic = "force-dynamic";
 
@@ -27,6 +29,16 @@ export default async function DashboardPage() {
   });
 
   const spectators = friendsRaw.filter((f) => !f.inDailyChallenge);
+
+  // Study plans with a week in progress (or coming up), newest first.
+  const planIds = await prisma.studyPlan.findMany({
+    orderBy: { createdAt: "desc" },
+    select: { id: true },
+    take: 3,
+  });
+  const plans = (await Promise.all(planIds.map((p) => loadPlan(p.id)))).filter(
+    (p) => p !== null && p.current !== null && p.members.length > 0,
+  ) as NonNullable<Awaited<ReturnType<typeof loadPlan>>>[];
   const board = friendsRaw
     .filter((f) => f.inDailyChallenge)
     .map((friend) => {
@@ -229,6 +241,63 @@ export default async function DashboardPage() {
           )}
         </ul>
       )}
+
+      {plans.map(({ plan, members, current, meta }) => {
+        const week = current!;
+        const wm = meta.get(week.id)!;
+        const due = wm.dueStr ? dueLabel(wm.dueStr, groupToday) : null;
+        const rows = [...members].sort((a, b) => {
+          const pa = a.sections.get(week.id)!;
+          const pb = b.sections.get(week.id)!;
+          return pct(pb.done, pb.total) - pct(pa.done, pa.total) || a.friend.name.localeCompare(b.friend.name);
+        });
+        return (
+          <section key={plan.id} className="rise-in mt-10" style={{ animationDelay: "300ms" }}>
+            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="font-display text-sm font-semibold tracking-[0.25em] text-text-muted uppercase">
+                <Link href={`/plans/${plan.id}`} className="hover:text-legend">
+                  {plan.name}
+                </Link>
+              </h2>
+              <span className="font-mono text-xs text-text-faint">
+                {wm.status === "upcoming" ? "next" : "this week"}: {week.title} · {weekRangeLabel(wm)}
+                {due && (
+                  <>
+                    {" · "}
+                    <span className={due.className}>{due.text}</span>
+                  </>
+                )}
+              </span>
+            </div>
+            <ul className="flex flex-col gap-1.5 border border-border bg-surface px-4 py-3">
+              {rows.map((m) => {
+                const wk = m.sections.get(week.id)!;
+                return (
+                  <li
+                    key={m.friend.id}
+                    className="grid grid-cols-[6.5rem_1fr_auto] items-center gap-3 sm:grid-cols-[9rem_1fr_8rem]"
+                  >
+                    <Link
+                      href={`/plans/${plan.id}?as=${m.friend.id}`}
+                      className="truncate font-display text-sm font-semibold text-text-primary hover:text-legend"
+                      title={`${m.friend.name}'s to-do list`}
+                    >
+                      {m.friend.name}
+                    </Link>
+                    <WeekProgress done={wk.done} total={wk.total} />
+                    <span className="text-right font-mono text-[10px] text-text-faint">
+                      overall {pct(m.overall.done, m.overall.total)}%
+                      {m.overdueWeeks > 0 && (
+                        <span className="text-bounty"> · {m.overdueWeeks} behind</span>
+                      )}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        );
+      })}
 
       {spectators.length > 0 && (
         <p className="mt-6 font-mono text-xs text-text-faint">
