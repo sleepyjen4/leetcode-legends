@@ -27,7 +27,8 @@ import { markDebtPaid, addDayOff, removeDayOff } from "@/lib/actions";
 import { StreakFlame } from "@/components/StreakFlame";
 import { Countdown } from "@/components/Countdown";
 import { ProgressCalendar, type CalendarDay } from "@/components/ProgressCalendar";
-import { ProgressBar } from "@/components/ProgressBar";
+import { WeekProgress } from "@/components/StudyTodo";
+import { loadPlan, pct } from "@/lib/plans";
 
 export const dynamic = "force-dynamic";
 
@@ -60,11 +61,7 @@ export default async function FriendPage({
     include: {
       results: { orderBy: { date: "desc" } },
       daysOff: { orderBy: { date: "asc" } },
-      studyPlans: {
-        include: {
-          plan: { include: { sections: { include: { problems: true } } } },
-        },
-      },
+      studyPlans: { select: { planId: true } },
     },
   });
 
@@ -110,29 +107,22 @@ export default async function FriendPage({
   );
 
   // Study plan progress
-  const planSlugs = friend.studyPlans.flatMap(({ plan }) =>
-    plan.sections.flatMap((s) => s.problems.map((p) => p.titleSlug)),
-  );
-  const solvedPlanSlugs = new Set(
-    (
-      await prisma.solvedProblem.findMany({
-        where: { friendId: friend.id, titleSlug: { in: planSlugs } },
-        select: { titleSlug: true },
-      })
-    ).map((s) => s.titleSlug),
-  );
-  const plans = friend.studyPlans.map(({ plan }) => {
-    const slugs = [
-      ...new Set(
-        plan.sections.flatMap((s) => s.problems.map((p) => p.titleSlug)),
-      ),
+  const plans = (
+    await Promise.all(friend.studyPlans.map(({ planId }) => loadPlan(planId)))
+  ).flatMap((loaded) => {
+    const mine = loaded?.members.find((m) => m.friend.id === friend.id);
+    if (!loaded || !mine) return [];
+    const week = loaded.current ? mine.sections.get(loaded.current.id) : undefined;
+    return [
+      {
+        id: loaded.plan.id,
+        name: loaded.plan.name,
+        weekTitle: loaded.current?.title ?? null,
+        week,
+        overall: mine.overall,
+        overdueWeeks: mine.overdueWeeks,
+      },
     ];
-    return {
-      id: plan.id,
-      name: plan.name,
-      total: slugs.length,
-      solved: slugs.filter((s) => solvedPlanSlugs.has(s)).length,
-    };
   });
 
   const upcomingDaysOff = friend.daysOff.filter(
@@ -272,15 +262,23 @@ export default async function FriendPage({
             {plans.map((p) => (
               <li key={p.id}>
                 <Link
-                  href={`/plans/${p.id}`}
-                  className="flex items-baseline justify-between font-mono text-xs text-text-primary hover:text-legend"
+                  href={`/plans/${p.id}?as=${friend.id}`}
+                  className="flex items-baseline justify-between gap-3 font-mono text-xs text-text-primary hover:text-legend"
                 >
                   <span>{p.name}</span>
                   <span className="text-text-muted">
-                    {p.solved}/{p.total}
+                    overall {pct(p.overall.done, p.overall.total)}%
+                    {p.overdueWeeks > 0 && (
+                      <span className="text-bounty"> · {p.overdueWeeks} behind</span>
+                    )}
                   </span>
                 </Link>
-                <ProgressBar value={p.solved} total={p.total} className="mt-1.5" />
+                {p.week && p.weekTitle && (
+                  <div className="mt-1.5">
+                    <p className="font-mono text-[10px] text-text-faint">{p.weekTitle}</p>
+                    <WeekProgress done={p.week.done} total={p.week.total} className="mt-1" />
+                  </div>
+                )}
               </li>
             ))}
           </ul>

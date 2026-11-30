@@ -15,6 +15,7 @@ import {
   type FriendSync,
 } from "./scoring";
 import { DEBT_PER_MISSED_DAY, DAILY_GOAL_POINTS } from "./leetcode";
+import { loadPlan, pct } from "./plans";
 
 interface DailyOutcome {
   friend: string;
@@ -191,64 +192,56 @@ export async function notifyRemindersIfNeeded(
   if (message) await postToWebhooks(message);
 }
 
-// Study plans: for any section due today or tomorrow (group time), post who
-// still has problems left. Once per section per day.
+// Study plans: for any week due today or tomorrow (group time), post each
+// member's to-do progress and tag whoever isn't done. Once per week per day.
 export async function notifyStudyDeadlinesIfNeeded(): Promise<void> {
   if (!webhooksConfigured()) return;
   const today = todayInTimezone(GROUP_TIMEZONE);
   const tomorrow = addDays(today, 1);
 
-  const sections = await prisma.studySection.findMany({
+  const due = await prisma.studySection.findMany({
     where: { dueDate: { in: [dayKey(today), dayKey(tomorrow)] } },
-    include: {
-      problems: true,
-      plan: { include: { members: { include: { friend: true } } } },
-    },
+    select: { id: true, planId: true },
   });
+  const planIds = [...new Set(due.map((d) => d.planId))];
 
-  for (const section of sections) {
-    const slugs = section.problems.map((p) => p.titleSlug);
-    const members = section.plan.members.map((m) => m.friend);
-    if (slugs.length === 0 || members.length === 0) continue;
+  for (const planId of planIds) {
+    const loaded = await loadPlan(planId);
+    if (!loaded) continue;
+    for (const section of loaded.plan.sections) {
+      if (!due.some((d) => d.id === section.id)) continue;
+      const rows = loaded.members.map((m) => ({
+        friend: m.friend,
+        progress: m.sections.get(section.id)!,
+      }));
+      if (rows.length === 0 || rows[0].progress.total === 0) continue;
+      const lagging = rows.filter((r) => r.progress.done < r.progress.total);
+      if (lagging.length === 0) continue;
+      if (!(await claim(today, `plan-due:${section.id}`))) continue;
 
-    const solved = await prisma.solvedProblem.findMany({
-      where: {
-        friendId: { in: members.map((m) => m.id) },
-        titleSlug: { in: slugs },
-      },
-    });
-    const countBy = new Map<string, number>();
-    for (const s of solved)
-      countBy.set(s.friendId, (countBy.get(s.friendId) ?? 0) + 1);
+      const dueStr = dayKeyToStr(section.dueDate!);
+      const when = dueStr === today ? "due **today**" : "due tomorrow";
+      const lines = rows
+        .map(({ friend, progress }) => {
+          const p = pct(progress.done, progress.total);
+          return `${p >= 100 ? "✅" : "📖"} ${friend.name}  ${p}%`;
+        })
+        .join("\n");
+      const mentions = lagging
+        .map((r) => r.friend.discordId)
+        .filter((id): id is string => Boolean(id))
+        .map((id) => `<@${id}>`)
+        .join(" ");
 
-    const lagging = members.filter((m) => (countBy.get(m.id) ?? 0) < slugs.length);
-    if (lagging.length === 0) continue;
-    if (!(await claim(today, `plan-due:${section.id}`))) continue;
-
-    const dueStr = dayKeyToStr(section.dueDate!);
-    const when = dueStr === today ? "due **today**" : "due tomorrow";
-    const lines = members
-      .map((m) => {
-        const n = countBy.get(m.id) ?? 0;
-        return n >= slugs.length
-          ? `✅ ${m.name}  ${n}/${slugs.length}`
-          : `📖 ${m.name}  ${n}/${slugs.length}`;
-      })
-      .join("\n");
-    const mentions = lagging
-      .map((m) => m.discordId)
-      .filter((id): id is string => Boolean(id))
-      .map((id) => `<@${id}>`)
-      .join(" ");
-
-    await postToWebhooks(
-      [
-        `### 📚 ${section.plan.name} — ${section.title} is ${when} (${formatDateLabel(section.dueDate!)})`,
-        lines,
-        mentions,
-      ]
-        .filter(Boolean)
-        .join("\n"),
-    );
+      await postToWebhooks(
+        [
+          `### 📚 ${loaded.plan.name} — ${section.title} is ${when} (${formatDateLabel(section.dueDate!)})`,
+          lines,
+          mentions,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      );
+    }
   }
 }
