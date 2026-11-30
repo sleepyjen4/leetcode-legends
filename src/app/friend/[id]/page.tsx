@@ -1,15 +1,33 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { prisma } from "@/lib/db";
-import { GROUP_TIMEZONE, computeFriendStats } from "@/lib/scoring";
-import { todayInTimezone, zonedMidnightUtc, formatDateLabel } from "@/lib/date";
+import {
+  computeFriendStats,
+  friendTimezone,
+  MAX_DAYS_OFF_PER_MONTH,
+} from "@/lib/scoring";
+import {
+  todayInTimezone,
+  formatDateLabel,
+  dayKeyToStr,
+  deadlineFor,
+  addMonths,
+  isMonthStr,
+  monthOf,
+  localTimeLabel,
+  utcOffsetLabel,
+} from "@/lib/date";
 import {
   DAILY_GOAL_POINTS,
+  DEBT_PER_MISSED_DAY,
   leetcodeProblemUrl,
   slugToTitle,
 } from "@/lib/leetcode";
-import { markDebtPaid } from "@/lib/actions";
+import { markDebtPaid, addDayOff, removeDayOff } from "@/lib/actions";
 import { StreakFlame } from "@/components/StreakFlame";
+import { Countdown } from "@/components/Countdown";
+import { ProgressCalendar, type CalendarDay } from "@/components/ProgressCalendar";
+import { ProgressBar } from "@/components/ProgressBar";
 
 export const dynamic = "force-dynamic";
 
@@ -29,41 +47,122 @@ export default async function FriendPage({
   searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
 }) {
   const { id } = await params;
-  const { page: pageParam } = await searchParams;
+  const {
+    page: pageParam,
+    month: monthParam,
+    notice: noticeParam,
+  } = await searchParams;
+  const first = (v: string | string[] | undefined) =>
+    Array.isArray(v) ? v[0] : v;
 
   const friend = await prisma.friend.findUnique({
     where: { id },
-    include: { results: { orderBy: { date: "desc" } } },
+    include: {
+      results: { orderBy: { date: "desc" } },
+      daysOff: { orderBy: { date: "asc" } },
+      studyPlans: {
+        include: {
+          plan: { include: { sections: { include: { problems: true } } } },
+        },
+      },
+    },
   });
 
   if (!friend) notFound();
 
-  const todayStr = todayInTimezone(GROUP_TIMEZONE);
-  const todayStart = zonedMidnightUtc(todayStr, GROUP_TIMEZONE);
+  // Everything on this page is in the friend's own timezone.
+  const tz = friendTimezone(friend);
+  const todayStr = todayInTimezone(tz);
+  const daysOffMap = new Map(
+    friend.daysOff.map((d) => [dayKeyToStr(d.date), d.reason]),
+  );
+  const daysOff = new Set(daysOffMap.keys());
 
-  const { owed, currentStreak } = computeFriendStats(friend.results, todayStr);
+  const stats = computeFriendStats(friend.results, todayStr, daysOff);
+  const { owed, currentStreak } = stats;
+  const doneToday = stats.todayResult?.metGoal ?? false;
+
+  const allSlugs = friend.results.flatMap((r) => r.problemSlugs);
+  const allDifficulties = await prisma.problemCache.findMany({
+    where: { titleSlug: { in: [...new Set(allSlugs)] } },
+  });
+  const difficultyBySlug = new Map(
+    allDifficulties.map((p) => [p.titleSlug, p.difficulty]),
+  );
+  const byDifficulty = { Easy: 0, Medium: 0, Hard: 0 } as Record<string, number>;
+  for (const slug of allSlugs) {
+    const d = difficultyBySlug.get(slug);
+    if (d) byDifficulty[d] = (byDifficulty[d] ?? 0) + 1;
+  }
+  const hitRate = stats.daysCounted
+    ? Math.round((stats.daysMet / stats.daysCounted) * 100)
+    : null;
+
+  // Calendar month
+  const currentMonth = monthOf(todayStr);
+  const requestedMonth = first(monthParam);
+  const monthStr =
+    isMonthStr(requestedMonth) && requestedMonth <= currentMonth
+      ? requestedMonth
+      : currentMonth;
+  const calendarDays = new Map<string, CalendarDay>(
+    friend.results.map((r) => [dayKeyToStr(r.date), r]),
+  );
+
+  // Study plan progress
+  const planSlugs = friend.studyPlans.flatMap(({ plan }) =>
+    plan.sections.flatMap((s) => s.problems.map((p) => p.titleSlug)),
+  );
+  const solvedPlanSlugs = new Set(
+    (
+      await prisma.solvedProblem.findMany({
+        where: { friendId: friend.id, titleSlug: { in: planSlugs } },
+        select: { titleSlug: true },
+      })
+    ).map((s) => s.titleSlug),
+  );
+  const plans = friend.studyPlans.map(({ plan }) => {
+    const slugs = [
+      ...new Set(
+        plan.sections.flatMap((s) => s.problems.map((p) => p.titleSlug)),
+      ),
+    ];
+    return {
+      id: plan.id,
+      name: plan.name,
+      total: slugs.length,
+      solved: slugs.filter((s) => solvedPlanSlugs.has(s)).length,
+    };
+  });
+
+  const upcomingDaysOff = friend.daysOff.filter(
+    (d) => dayKeyToStr(d.date) >= todayStr,
+  );
+  const notice = first(noticeParam);
+
+  const pageNum = Number(first(pageParam));
+  const href = (next: { month?: string; page?: number }) => {
+    const q = new URLSearchParams();
+    const m = next.month ?? (monthStr !== currentMonth ? monthStr : undefined);
+    const p = next.page ?? (Number.isInteger(pageNum) && pageNum > 1 ? pageNum : undefined);
+    if (m && m !== currentMonth) q.set("month", m);
+    if (p && p > 1) q.set("page", String(p));
+    const qs = q.toString();
+    return qs ? `?${qs}` : `/friend/${friend.id}`;
+  };
 
   const totalPages = Math.max(
     1,
     Math.ceil(friend.results.length / DAYS_PER_PAGE),
   );
-  const requestedPage = Number(
-    Array.isArray(pageParam) ? pageParam[0] : pageParam,
-  );
-  const page = Number.isInteger(requestedPage)
-    ? Math.min(Math.max(requestedPage, 1), totalPages)
+  const page = Number.isInteger(pageNum)
+    ? Math.min(Math.max(pageNum, 1), totalPages)
     : 1;
   const pageResults = friend.results.slice(
     (page - 1) * DAYS_PER_PAGE,
     page * DAYS_PER_PAGE,
   );
 
-  const cachedDifficulties = await prisma.problemCache.findMany({
-    where: { titleSlug: { in: pageResults.flatMap((r) => r.problemSlugs) } },
-  });
-  const difficultyBySlug = new Map(
-    cachedDifficulties.map((p) => [p.titleSlug, p.difficulty]),
-  );
 
   return (
     <main className="relative z-10 mx-auto w-full max-w-2xl flex-1 px-5 py-14 sm:py-20">
@@ -86,6 +185,20 @@ export default async function FriendPage({
           <p className="mt-1 font-mono text-xs text-text-faint">
             @{friend.leetcodeUsername}
           </p>
+          <p className="mt-1 font-mono text-xs text-text-muted">
+            {tz.replaceAll("_", " ")} ({utcOffsetLabel(tz)}) · {localTimeLabel(tz)} local
+            {friend.inDailyChallenge && !doneToday && !daysOff.has(todayStr) && (
+              <>
+                {" · "}
+                <Countdown deadline={deadlineFor(todayStr, tz).toISOString()} />
+              </>
+            )}
+          </p>
+          {!friend.inDailyChallenge && (
+            <p className="mt-1 font-mono text-[10px] tracking-widest text-text-faint uppercase">
+              not in the daily $ challenge
+            </p>
+          )}
         </div>
         <div className="flex gap-3">
           <div className="border border-border bg-surface px-4 py-2.5 text-right">
@@ -103,6 +216,162 @@ export default async function FriendPage({
         </div>
       </div>
 
+      {notice && (
+        <p className="mb-6 border border-pending/40 bg-pending-dim px-4 py-2.5 font-mono text-xs text-pending">
+          {notice}
+        </p>
+      )}
+
+      <dl
+        className="rise-in mb-6 grid grid-cols-2 gap-2 sm:grid-cols-4"
+        style={{ animationDelay: "90ms" }}
+      >
+        <StatTile label="Current streak" value={`${currentStreak}d`} />
+        <StatTile label="Longest streak" value={`${stats.longestStreak}d`} />
+        <StatTile
+          label="Solved"
+          value={String(allSlugs.length)}
+          sub={
+            <>
+              <span className="text-legend">{byDifficulty.Easy}E</span>{" "}
+              <span className="text-medium">{byDifficulty.Medium}M</span>{" "}
+              <span className="text-bounty">{byDifficulty.Hard}H</span>
+            </>
+          }
+        />
+        <StatTile
+          label="Goal hit rate"
+          value={hitRate === null ? "—" : `${hitRate}%`}
+          sub={`${stats.daysMet}/${stats.daysCounted} days`}
+        />
+      </dl>
+
+      <div className="rise-in mb-6" style={{ animationDelay: "110ms" }}>
+        <ProgressCalendar
+          monthStr={monthStr}
+          todayStr={todayStr}
+          days={calendarDays}
+          daysOff={daysOffMap}
+          difficultyBySlug={difficultyBySlug}
+          prevHref={href({ month: addMonths(monthStr, -1), page: 1 })}
+          nextHref={
+            monthStr < currentMonth
+              ? href({ month: addMonths(monthStr, 1), page: 1 })
+              : null
+          }
+          maxDaysOff={MAX_DAYS_OFF_PER_MONTH}
+        />
+      </div>
+
+      {plans.length > 0 && (
+        <section className="mb-6 border border-border bg-surface p-4">
+          <h2 className="mb-3 font-display text-sm font-semibold tracking-[0.2em] text-text-muted uppercase">
+            Study plans
+          </h2>
+          <ul className="flex flex-col gap-3">
+            {plans.map((p) => (
+              <li key={p.id}>
+                <Link
+                  href={`/plans/${p.id}`}
+                  className="flex items-baseline justify-between font-mono text-xs text-text-primary hover:text-legend"
+                >
+                  <span>{p.name}</span>
+                  <span className="text-text-muted">
+                    {p.solved}/{p.total}
+                  </span>
+                </Link>
+                <ProgressBar value={p.solved} total={p.total} className="mt-1.5" />
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {friend.inDailyChallenge && MAX_DAYS_OFF_PER_MONTH > 0 && (
+        <details className="group mb-8 border border-border bg-surface">
+          <summary className="cursor-pointer list-none px-4 py-3 font-display text-sm font-semibold tracking-[0.2em] text-text-muted uppercase transition-colors hover:text-rest">
+            <span className="mr-1.5 inline-block transition-transform group-open:rotate-90">
+              ▸
+            </span>
+            Days off
+            <span className="ml-2 font-mono text-[10px] tracking-normal normal-case text-text-faint">
+              {MAX_DAYS_OFF_PER_MONTH} per month · no ${DEBT_PER_MISSED_DAY}, streak kept
+            </span>
+          </summary>
+          <div className="border-t border-border px-4 py-4">
+            <form
+              action={async (formData: FormData) => {
+                "use server";
+                await addDayOff(friend.id, formData);
+              }}
+              className="flex flex-col gap-2 sm:flex-row sm:items-end"
+            >
+              <label className="flex flex-col gap-1 font-mono text-[10px] tracking-widest text-text-muted uppercase">
+                Date
+                <input
+                  type="date"
+                  name="date"
+                  required
+                  min={todayStr}
+                  defaultValue={todayStr}
+                  className="border border-border bg-bg px-2 py-1.5 font-mono text-xs text-text-primary outline-none focus:border-rest"
+                />
+              </label>
+              <label className="flex flex-1 flex-col gap-1 font-mono text-[10px] tracking-widest text-text-muted uppercase">
+                Reason (optional)
+                <input
+                  name="reason"
+                  maxLength={120}
+                  placeholder="exam, travelling, sick…"
+                  className="border border-border bg-bg px-2 py-1.5 font-mono text-xs text-text-primary outline-none placeholder:text-text-faint focus:border-rest"
+                />
+              </label>
+              <button
+                type="submit"
+                className="cursor-pointer border border-rest/40 bg-rest-dim px-4 py-1.5 font-mono text-[10px] font-bold tracking-widest text-rest uppercase"
+              >
+                take day off
+              </button>
+            </form>
+            {upcomingDaysOff.length > 0 && (
+              <ul className="mt-3 flex flex-col gap-1.5">
+                {upcomingDaysOff.map((d) => {
+                  const ds = dayKeyToStr(d.date);
+                  return (
+                    <li
+                      key={ds}
+                      className="flex items-center justify-between font-mono text-xs text-text-muted"
+                    >
+                      <span>
+                        <span className="text-rest">{formatDateLabel(d.date)}</span>
+                        {d.reason && ` — ${d.reason}`}
+                      </span>
+                      <form
+                        action={async () => {
+                          "use server";
+                          await removeDayOff(friend.id, ds);
+                        }}
+                      >
+                        <button
+                          type="submit"
+                          className="cursor-pointer text-[10px] tracking-widest text-text-faint uppercase hover:text-bounty"
+                        >
+                          cancel
+                        </button>
+                      </form>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </details>
+      )}
+
+      <h2 className="mb-3 font-display text-sm font-semibold tracking-[0.25em] text-text-muted uppercase">
+        Day log
+      </h2>
+
       {friend.results.length === 0 ? (
         <p
           className="rise-in font-mono text-sm text-text-muted"
@@ -117,7 +386,9 @@ export default async function FriendPage({
       ) : (
         <ul className="flex flex-col gap-2.5">
           {pageResults.map((result, i) => {
-            const isToday = result.date.getTime() === todayStart.getTime();
+            const resultDay = dayKeyToStr(result.date);
+            const isToday = resultDay === todayStr;
+            const isOff = daysOff.has(resultDay);
             return (
               <li
                 key={result.id}
@@ -174,9 +445,17 @@ export default async function FriendPage({
                     <span className="border border-legend/40 bg-legend-dim px-2 py-1 font-mono text-[10px] font-bold tracking-widest text-legend uppercase">
                       done
                     </span>
+                  ) : isOff ? (
+                    <span className="border border-rest/40 bg-rest-dim px-2 py-1 font-mono text-[10px] font-bold tracking-widest text-rest uppercase">
+                      day off
+                    </span>
                   ) : isToday ? (
                     <span className="pulse-pending border border-pending/40 bg-pending-dim px-2 py-1 font-mono text-[10px] font-bold tracking-widest text-pending uppercase">
                       in progress
+                    </span>
+                  ) : !result.inChallenge ? (
+                    <span className="border border-border px-2 py-1 font-mono text-[10px] font-bold tracking-widest text-text-faint uppercase">
+                      tracked
                     </span>
                   ) : (
                     <>
@@ -197,7 +476,9 @@ export default async function FriendPage({
                               : "text-text-primary"
                           }`}
                         >
-                          {result.debtPaid ? "paid ✓ (undo)" : "mark $5 paid"}
+                          {result.debtPaid
+                            ? "paid ✓ (undo)"
+                            : `mark $${DEBT_PER_MISSED_DAY} paid`}
                         </button>
                       </form>
                     </>
@@ -216,7 +497,7 @@ export default async function FriendPage({
         >
           {page > 1 && (
             <Link
-              href={`?page=${page - 1}`}
+              href={href({ page: page - 1 })}
               aria-label="Previous page"
               className="border border-border bg-surface px-2.5 py-1 font-mono text-xs text-text-muted transition-colors hover:border-border-strong hover:text-legend"
             >
@@ -235,7 +516,7 @@ export default async function FriendPage({
             ) : (
               <Link
                 key={n}
-                href={`?page=${n}`}
+                href={href({ page: n })}
                 className="border border-border bg-surface px-2.5 py-1 font-mono text-xs text-text-muted transition-colors hover:border-border-strong hover:text-legend"
               >
                 {n}
@@ -244,7 +525,7 @@ export default async function FriendPage({
           )}
           {page < totalPages && (
             <Link
-              href={`?page=${page + 1}`}
+              href={href({ page: page + 1 })}
               aria-label="Next page"
               className="border border-border bg-surface px-2.5 py-1 font-mono text-xs text-text-muted transition-colors hover:border-border-strong hover:text-legend"
             >
@@ -258,5 +539,25 @@ export default async function FriendPage({
         Goal is {DAILY_GOAL_POINTS}+ points/day (easy=1, medium=2, hard=3).
       </p>
     </main>
+  );
+}
+
+function StatTile({
+  label,
+  value,
+  sub,
+}: {
+  label: string;
+  value: string;
+  sub?: React.ReactNode;
+}) {
+  return (
+    <div className="border border-border bg-surface px-3 py-2.5">
+      <dt className="font-mono text-[9px] tracking-widest text-text-muted uppercase">
+        {label}
+      </dt>
+      <dd className="font-display text-xl font-bold text-text-primary">{value}</dd>
+      {sub && <dd className="font-mono text-[10px] text-text-faint">{sub}</dd>}
+    </div>
   );
 }

@@ -13,9 +13,13 @@ model Friend {
   name             String
   leetcodeUsername String        @unique
   discordId        String? // Discord user snowflake, for @mentioning them in reminders. Optional.
+  timezone         String? // IANA zone their day is scored in (deadline = their local midnight). Null = GROUP_TIMEZONE.
+  inDailyChallenge Boolean       @default(true) // false = tracked (calendar, study plans) but no daily $ goal
   createdAt        DateTime      @default(now())
   results          DailyResult[]
   solvedProblems   SolvedProblem[]
+  daysOff          DayOff[]
+  studyPlans       StudyPlanMember[]
 }
 
 // First accepted submissions only!
@@ -32,11 +36,12 @@ model DailyResult {
   id           String   @id @default(cuid())
   friendId     String
   friend       Friend   @relation(fields: [friendId], references: [id], onDelete: Cascade)
-  date         DateTime // calendar day being scored, stored at midnight UTC
+  date         DateTime // calendar day key: that day at 00:00 UTC (see dayKey in date.ts), whatever the friend's timezone
   pointsEarned Int
   problemSlugs String[] // titleSlugs counted toward pointsEarned, for transparency
   metGoal      Boolean
   debtPaid     Boolean  @default(false) // only meaningful when metGoal = false
+  inChallenge  Boolean  @default(true) // whether the friend was in the $ challenge when this day was scored
   createdAt    DateTime @default(now())
 
   @@unique([friendId, date])
@@ -49,9 +54,62 @@ model ProblemCache {
 }
 
 model NotificationLog {
-  date   DateTime // the day the notification is about, midnight UTC
-  type   String // "summary" (yesterday's results) | "reminder" (still-behind nudge)
+  date   DateTime // day key the notification is about (00:00 UTC of that calendar day)
+  type   String // "summary" | "reminder:<friendId>" | "plan-due:<sectionId>"
   sentAt DateTime @default(now())
 
   @@id([date, type])
+}
+
+// A pre-declared pass: the day doesn't cost money and doesn't break a streak.
+model DayOff {
+  friendId  String
+  friend    Friend   @relation(fields: [friendId], references: [id], onDelete: Cascade)
+  date      DateTime // day key (00:00 UTC of that calendar day)
+  reason    String?
+  createdAt DateTime @default(now())
+
+  @@id([friendId, date])
+}
+
+// Study plans (e.g. RSP): ordered sections of LeetCode problems, progress is
+// read straight from SolvedProblem so nobody has to tick anything off.
+model StudyPlan {
+  id          String            @id @default(cuid())
+  name        String
+  description String?
+  createdAt   DateTime          @default(now())
+  sections    StudySection[]
+  members     StudyPlanMember[]
+}
+
+model StudySection {
+  id       String         @id @default(cuid())
+  planId   String
+  plan     StudyPlan      @relation(fields: [planId], references: [id], onDelete: Cascade)
+  title    String
+  notes    String?
+  position Int
+  dueDate  DateTime? // day key; due by the end of that day in each member's timezone
+  problems StudyProblem[]
+}
+
+model StudyProblem {
+  id        String       @id @default(cuid())
+  sectionId String
+  section   StudySection @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  titleSlug String
+  position  Int
+
+  @@unique([sectionId, titleSlug])
+}
+
+model StudyPlanMember {
+  planId   String
+  plan     StudyPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  friendId String
+  friend   Friend    @relation(fields: [friendId], references: [id], onDelete: Cascade)
+  joinedAt DateTime  @default(now())
+
+  @@id([planId, friendId])
 }
