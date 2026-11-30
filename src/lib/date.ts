@@ -58,6 +58,12 @@ export function dayKey(dateStr: string): Date {
   return new Date(`${dateStr}T00:00:00Z`);
 }
 
+// True for a proper day key (00:00:00.000 UTC). Anything else is a leftover
+// from the pre-timezone version of the app and is ignored.
+export function isDayKey(date: Date): boolean {
+  return date.getTime() % 86_400_000 === 0;
+}
+
 export function dayKeyToStr(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
