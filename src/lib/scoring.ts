@@ -9,11 +9,36 @@ import {
   type RecentAcSubmission,
   type ProblemDifficulty,
 } from "./leetcode";
-import { zonedMidnightUtc, addDays, formatDateInTimezone } from "./date";
+import {
+  zonedMidnightUtc,
+  addDays,
+  dayKey,
+  dayKeyToStr,
+  todayInTimezone,
+  isValidTimezone,
+} from "./date";
 
 export const GROUP_TIMEZONE = process.env.GROUP_TIMEZONE || "UTC";
 
-async function difficultiesFor(
+// How many day-off passes each person gets per calendar month. 0 turns them off.
+export const MAX_DAYS_OFF_PER_MONTH = Math.max(
+  0,
+  Number(process.env.MAX_DAYS_OFF_PER_MONTH ?? 2) || 0,
+);
+
+// Each friend's day runs midnight-to-midnight in their own timezone, so the
+// deadline is always 12am wherever they are.
+export function friendTimezone(friend: { timezone?: string | null }): string {
+  return friend.timezone && isValidTimezone(friend.timezone)
+    ? friend.timezone
+    : GROUP_TIMEZONE;
+}
+
+export function friendToday(friend: { timezone?: string | null }): string {
+  return todayInTimezone(friendTimezone(friend));
+}
+
+export async function difficultiesFor(
   titleSlugs: string[],
 ): Promise<Map<string, ProblemDifficulty>> {
   const uniqueSlugs = [...new Set(titleSlugs)];
@@ -86,18 +111,21 @@ export interface SyncResult {
   problemSlugs: string[];
 }
 
-export async function syncFriendForDate(
-  friend: { id: string; leetcodeUsername: string },
+type SyncableFriend = {
+  id: string;
+  leetcodeUsername: string;
+  timezone: string | null;
+  inDailyChallenge: boolean;
+};
+
+// Scores one calendar day for a friend from what's already in SolvedProblem.
+async function scoreFriendDay(
+  friend: SyncableFriend,
   dateStr: string,
 ): Promise<SyncResult> {
-  const dayStart = zonedMidnightUtc(dateStr, GROUP_TIMEZONE);
-  const dayEnd = zonedMidnightUtc(addDays(dateStr, 1), GROUP_TIMEZONE);
-
-  const submissions = await fetchRecentAcSubmissions(
-    friend.leetcodeUsername,
-    50,
-  );
-  await recordFirstAccepted(friend.id, submissions);
+  const tz = friendTimezone(friend);
+  const dayStart = zonedMidnightUtc(dateStr, tz);
+  const dayEnd = zonedMidnightUtc(addDays(dateStr, 1), tz);
 
   // Only problems whose *first* accepted submission fell on this day count,
   // so re-solving an old problem never moves it to a new day.
@@ -124,56 +152,108 @@ export async function syncFriendForDate(
   }
 
   const metGoal = pointsEarned >= DAILY_GOAL_POINTS;
+  const date = dayKey(dateStr);
+  const inChallenge = friend.inDailyChallenge;
 
   await prisma.dailyResult.upsert({
-    where: { friendId_date: { friendId: friend.id, date: dayStart } },
-    update: { pointsEarned, problemSlugs, metGoal },
+    where: { friendId_date: { friendId: friend.id, date } },
+    update: { pointsEarned, problemSlugs, metGoal, inChallenge },
     create: {
       friendId: friend.id,
-      date: dayStart,
+      date,
       pointsEarned,
       problemSlugs,
       metGoal,
+      inChallenge,
     },
   });
 
   return { pointsEarned, metGoal, problemSlugs };
 }
 
-export async function syncAllFriends(dateStr: string) {
-  const friends = await prisma.friend.findMany();
+// Pulls a friend's recent accepted submissions once, then scores each day.
+export async function syncFriend(
+  friend: SyncableFriend,
+  dateStrs: string[],
+): Promise<Map<string, SyncResult>> {
+  const submissions = await fetchRecentAcSubmissions(
+    friend.leetcodeUsername,
+    50,
+  );
+  await recordFirstAccepted(friend.id, submissions);
 
-  const results = [];
-  for (const friend of friends) {
-    try {
-      const result = await syncFriendForDate(friend, dateStr);
-      results.push({
-        friend: friend.name,
-        discordId: friend.discordId,
-        ...result,
-      });
-    } catch (err) {
-      results.push({
-        friend: friend.name,
-        discordId: friend.discordId,
-        error: (err as Error).message,
-      });
-    }
+  const days = new Map<string, SyncResult>();
+  for (const dateStr of [...new Set(dateStrs)].sort()) {
+    days.set(dateStr, await scoreFriendDay(friend, dateStr));
   }
-  return { date: dateStr, results };
+  return days;
 }
 
-// Re-syncs both "today" and "yesterday" every time it's called. Yesterday is
-// re-checked (not just today) because the deal's deadline is lenient about
-// going past midnight — a submission logged at 12:20am should still count
-// toward the previous day even if a sync already ran before that happened.
-export async function syncRecentDays(todayStr: string) {
-  const yesterdayStr = addDays(todayStr, -1);
-  const [yesterday, today] = await Promise.all([
-    syncAllFriends(yesterdayStr),
-    syncAllFriends(todayStr),
-  ]);
-  return { yesterday, today };
+export async function syncFriendForDate(
+  friend: SyncableFriend,
+  dateStr: string,
+): Promise<SyncResult> {
+  const days = await syncFriend(friend, [dateStr]);
+  return days.get(dateStr)!;
+}
+
+type FriendRecord = Awaited<ReturnType<typeof prisma.friend.findMany>>[number];
+
+export interface FriendSync {
+  friend: FriendRecord;
+  today: string; // the friend's own current date
+  days: Map<string, SyncResult>;
+  error?: string;
+}
+
+// Syncs every friend for their own "today" and "yesterday" (in their own
+// timezone), plus any `extraDates`. Yesterday is re-checked because a sync
+// may have run before their day actually ended.
+export async function syncRecentDays(
+  extraDates: string[] = [],
+): Promise<FriendSync[]> {
+  const friends = await prisma.friend.findMany({ orderBy: { name: "asc" } });
+  const out: FriendSync[] = [];
+  for (const friend of friends) {
+    const today = friendToday(friend);
+    try {
+      const days = await syncFriend(friend, [
+        addDays(today, -1),
+        today,
+        ...extraDates,
+      ]);
+      out.push({ friend, today, days });
+    } catch (err) {
+      out.push({ friend, today, days: new Map(), error: (err as Error).message });
+    }
+  }
+  return out;
+}
+
+// Backfill a specific calendar date for everyone (each in their own timezone).
+export async function syncAllFriends(dateStr: string) {
+  const synced = await syncRecentDays([dateStr]);
+  return {
+    date: dateStr,
+    results: synced.map(({ friend, days, error }) => ({
+      friend: friend.name,
+      ...(error ? { error } : days.get(dateStr)),
+    })),
+  };
+}
+
+// The most recent date that has fully ended for everyone in the daily
+// challenge. With friends in several timezones, a day isn't final until the
+// westernmost person's midnight has passed.
+export function latestFinishedDay(
+  friends: { timezone: string | null; inDailyChallenge: boolean }[],
+): string {
+  const todays = friends
+    .filter((f) => f.inDailyChallenge)
+    .map((f) => friendToday(f))
+    .sort();
+  const earliestToday = todays[0] ?? todayInTimezone(GROUP_TIMEZONE);
+  return addDays(earliestToday, -1);
 }
 
 interface ResultLike {
@@ -181,38 +261,71 @@ interface ResultLike {
   metGoal: boolean;
   debtPaid: boolean;
   pointsEarned: number;
+  inChallenge?: boolean;
 }
 
-export interface FriendStats {
-  todayResult: ResultLike | undefined;
+export interface FriendStats<R extends ResultLike = ResultLike> {
+  todayResult: R | undefined;
   owed: number;
+  owedDays: number;
   currentStreak: number;
+  longestStreak: number;
+  daysCounted: number; // finished challenge days that weren't days off
+  daysMet: number;
 }
 
-export function computeFriendStats(
-  results: ResultLike[],
+export function computeFriendStats<R extends ResultLike>(
+  results: R[],
   todayStr: string,
-): FriendStats {
-  const todayStart = zonedMidnightUtc(todayStr, GROUP_TIMEZONE);
-  const todayResult = results.find(
-    (r) => r.date.getTime() === todayStart.getTime(),
-  );
+  daysOff: Set<string> = new Set(),
+): FriendStats<R> {
+  const byDate = new Map<string, R>();
+  for (const r of results) byDate.set(dayKeyToStr(r.date), r);
 
-  const owedDays = results.filter(
-    (r) => !r.metGoal && !r.debtPaid && r.date.getTime() < todayStart.getTime(),
-  ).length;
+  const todayResult = byDate.get(todayStr);
 
-  const metByDate = new Map<string, boolean>();
-  for (const r of results) {
-    metByDate.set(formatDateInTimezone(r.date, GROUP_TIMEZONE), r.metGoal);
+  let owedDays = 0;
+  let daysCounted = 0;
+  let daysMet = 0;
+  for (const [dateStr, r] of byDate) {
+    if (dateStr >= todayStr || daysOff.has(dateStr)) continue;
+    if (r.inChallenge === false) continue;
+    daysCounted++;
+    if (r.metGoal) daysMet++;
+    else if (!r.debtPaid) owedDays++;
   }
 
+  const met = (d: string) => byDate.get(d)?.metGoal === true;
+
+  // Days off neither extend nor break a streak.
   let currentStreak = 0;
-  let cursor = metByDate.get(todayStr) ? todayStr : addDays(todayStr, -1);
-  while (metByDate.get(cursor)) {
-    currentStreak++;
+  let cursor = met(todayStr) ? todayStr : addDays(todayStr, -1);
+  while (met(cursor) || daysOff.has(cursor)) {
+    if (met(cursor)) currentStreak++;
     cursor = addDays(cursor, -1);
   }
 
-  return { todayResult, owed: owedDays * DEBT_PER_MISSED_DAY, currentStreak };
+  let longestStreak = 0;
+  const dates = [...byDate.keys()].sort();
+  if (dates.length > 0) {
+    let run = 0;
+    for (let d = dates[0]; d <= todayStr; d = addDays(d, 1)) {
+      if (met(d)) {
+        run++;
+        longestStreak = Math.max(longestStreak, run);
+      } else if (!daysOff.has(d) && d !== todayStr) {
+        run = 0;
+      }
+    }
+  }
+
+  return {
+    todayResult,
+    owed: owedDays * DEBT_PER_MISSED_DAY,
+    owedDays,
+    currentStreak,
+    longestStreak,
+    daysCounted,
+    daysMet,
+  };
 }

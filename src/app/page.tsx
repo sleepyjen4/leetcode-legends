@@ -1,26 +1,48 @@
 import Link from "next/link";
 import { prisma } from "@/lib/db";
-import { GROUP_TIMEZONE, computeFriendStats } from "@/lib/scoring";
-import { todayInTimezone } from "@/lib/date";
+import {
+  GROUP_TIMEZONE,
+  computeFriendStats,
+  friendTimezone,
+} from "@/lib/scoring";
+import {
+  todayInTimezone,
+  dayKeyToStr,
+  deadlineFor,
+  localTimeLabel,
+} from "@/lib/date";
 import { DAILY_GOAL_POINTS, DEBT_PER_MISSED_DAY } from "@/lib/leetcode";
 import { triggerSyncNow } from "@/lib/actions";
 import { StreakFlame } from "@/components/StreakFlame";
+import { Countdown } from "@/components/Countdown";
 
 export const dynamic = "force-dynamic";
 
 export default async function DashboardPage() {
-  const todayStr = todayInTimezone(GROUP_TIMEZONE);
+  const groupToday = todayInTimezone(GROUP_TIMEZONE);
 
   const friendsRaw = await prisma.friend.findMany({
-    include: { results: { orderBy: { date: "desc" } } },
+    include: { results: { orderBy: { date: "desc" } }, daysOff: true },
     orderBy: { name: "asc" },
   });
 
+  const spectators = friendsRaw.filter((f) => !f.inDailyChallenge);
   const board = friendsRaw
-    .map((friend) => ({
-      friend,
-      ...computeFriendStats(friend.results, todayStr),
-    }))
+    .filter((f) => f.inDailyChallenge)
+    .map((friend) => {
+      // Everyone's "today" and deadline are in their own timezone.
+      const tz = friendTimezone(friend);
+      const todayStr = todayInTimezone(tz);
+      const daysOff = new Set(friend.daysOff.map((d) => dayKeyToStr(d.date)));
+      return {
+        friend,
+        tz,
+        todayStr,
+        offToday: daysOff.has(todayStr),
+        deadline: deadlineFor(todayStr, tz).toISOString(),
+        ...computeFriendStats(friend.results, todayStr, daysOff),
+      };
+    })
     .sort(
       (a, b) =>
         (b.todayResult?.pointsEarned ?? -1) -
@@ -46,13 +68,17 @@ export default async function DashboardPage() {
             no excuses, no honor system.
           </p>
         </div>
-        <Link
-          href="/manage"
-          className="rise-in shrink-0 self-start font-mono text-xs tracking-widest text-text-muted uppercase transition-colors hover:text-legend sm:self-end"
+        <nav
+          className="rise-in flex shrink-0 flex-col gap-1.5 self-start font-mono text-xs tracking-widest text-text-muted uppercase sm:items-end sm:self-end"
           style={{ animationDelay: "80ms" }}
         >
-          [ manage roster ]
-        </Link>
+          <Link href="/plans" className="transition-colors hover:text-legend">
+            [ study plans ]
+          </Link>
+          <Link href="/manage" className="transition-colors hover:text-legend">
+            [ manage roster ]
+          </Link>
+        </nav>
       </header>
 
       <form
@@ -75,7 +101,12 @@ export default async function DashboardPage() {
         <h2 className="font-display text-sm font-semibold tracking-[0.25em] text-text-muted uppercase">
           Today&apos;s Standings
         </h2>
-        <span className="font-mono text-xs text-text-faint">{todayStr}</span>
+        <span
+          className="font-mono text-xs text-text-faint"
+          title="Each person's day ends at midnight in their own timezone"
+        >
+          {groupToday} · deadline = local 12am
+        </span>
       </div>
 
       {board.length === 0 ? (
@@ -94,16 +125,33 @@ export default async function DashboardPage() {
         </p>
       ) : (
         <ul className="flex flex-col gap-2.5">
-          {board.map(({ friend, todayResult, owed, currentStreak }, i) => {
+          {board.map(
+            (
+              {
+                friend,
+                tz,
+                todayStr,
+                offToday,
+                deadline,
+                todayResult,
+                owed,
+                currentStreak,
+              },
+              i,
+            ) => {
             let statusLabel: string;
             let statusClass: string;
             let animatePending = false;
-            if (!todayResult) {
-              statusLabel = "awaiting sync";
-              statusClass = "border-border text-text-faint";
-            } else if (todayResult.metGoal) {
+            const showCountdown = !todayResult?.metGoal && !offToday;
+            if (todayResult?.metGoal) {
               statusLabel = "done";
               statusClass = "border-legend/40 bg-legend-dim text-legend";
+            } else if (offToday) {
+              statusLabel = "day off";
+              statusClass = "border-rest/40 bg-rest-dim text-rest";
+            } else if (!todayResult) {
+              statusLabel = "awaiting sync";
+              statusClass = "border-border text-text-faint";
             } else {
               statusLabel = "in progress";
               statusClass = "border-pending/40 bg-pending-dim text-pending";
@@ -137,7 +185,19 @@ export default async function DashboardPage() {
                     </p>
                     <p className="truncate font-mono text-xs text-text-faint">
                       @{friend.leetcodeUsername}
+                      {tz !== GROUP_TIMEZONE && (
+                        <span title={tz}>
+                          {" "}
+                          · {localTimeLabel(tz)} {tz.split("/").pop()?.replaceAll("_", " ")}
+                          {todayStr !== groupToday && ` (${todayStr.slice(5)})`}
+                        </span>
+                      )}
                     </p>
+                    {showCountdown && (
+                      <p className="font-mono text-[11px] text-text-muted">
+                        <Countdown deadline={deadline} />
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex shrink-0 items-center gap-3">
@@ -165,8 +225,26 @@ export default async function DashboardPage() {
                 </Link>
               </li>
             );
-          })}
+            },
+          )}
         </ul>
+      )}
+
+      {spectators.length > 0 && (
+        <p className="mt-6 font-mono text-xs text-text-faint">
+          Also tracking (not in the daily challenge):{" "}
+          {spectators.map((f, i) => (
+            <span key={f.id}>
+              {i > 0 && ", "}
+              <Link
+                href={`/friend/${f.id}`}
+                className="text-text-muted underline-offset-4 hover:text-legend hover:underline"
+              >
+                {f.name}
+              </Link>
+            </span>
+          ))}
+        </p>
       )}
     </main>
   );

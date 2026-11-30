@@ -51,8 +51,125 @@ function zoneOffsetMs(at: Date, timeZone: string): number {
   return at.getTime() - localAsUtc.getTime();
 }
 
+// Calendar days are stored as "day keys": that calendar date at 00:00 UTC.
+// A day key names a date, not an instant, so it means the same day whatever
+// timezone the friend it belongs to is in.
+export function dayKey(dateStr: string): Date {
+  return new Date(`${dateStr}T00:00:00Z`);
+}
+
+export function dayKeyToStr(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+// The instant `dateStr` ends for someone in `timeZone`: their next local midnight.
+export function deadlineFor(dateStr: string, timeZone: string): Date {
+  return zonedMidnightUtc(addDays(dateStr, 1), timeZone);
+}
+
+export function isValidTimezone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function allTimezones(): string[] {
+  const zones = Intl.supportedValuesOf("timeZone");
+  return zones.includes("UTC") ? zones : ["UTC", ...zones];
+}
+
+// e.g. "UTC+11", "UTC-4:30"
+export function utcOffsetLabel(timeZone: string, at: Date = new Date()): string {
+  const minutes = Math.round(-zoneOffsetMs(at, timeZone) / 60000);
+  const sign = minutes < 0 ? "-" : "+";
+  const abs = Math.abs(minutes);
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  return `UTC${sign}${h}${m ? `:${String(m).padStart(2, "0")}` : ""}`;
+}
+
+export function localHour(timeZone: string, at: Date = new Date()): number {
+  const hour = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour: "numeric",
+    hour12: false,
+  }).format(at);
+  return Number(hour) % 24;
+}
+
+export function localTimeLabel(timeZone: string, at: Date = new Date()): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(at);
+}
+
+// "5h 12m", "48m", "0m"
+export function formatDuration(ms: number): string {
+  const totalMinutes = Math.max(0, Math.floor(ms / 60000));
+  const h = Math.floor(totalMinutes / 60);
+  const m = totalMinutes % 60;
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+export function daysBetween(fromStr: string, toStr: string): number {
+  return Math.round(
+    (dayKey(toStr).getTime() - dayKey(fromStr).getTime()) / 86_400_000,
+  );
+}
+
+// 0 = Monday ... 6 = Sunday
+export function weekdayIndex(dateStr: string): number {
+  return (dayKey(dateStr).getUTCDay() + 6) % 7;
+}
+
+export function monthOf(dateStr: string): string {
+  return dateStr.slice(0, 7);
+}
+
+export function addMonths(monthStr: string, months: number): string {
+  const [y, m] = monthStr.split("-").map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + months, 1));
+  return d.toISOString().slice(0, 7);
+}
+
+export function daysInMonth(monthStr: string): string[] {
+  const [y, m] = monthStr.split("-").map(Number);
+  const count = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return Array.from(
+    { length: count },
+    (_, i) => `${monthStr}-${String(i + 1).padStart(2, "0")}`,
+  );
+}
+
+export function isMonthStr(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(value);
+}
+
+export function isDateStr(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    dayKeyToStr(dayKey(value)) === value
+  );
+}
+
+export function formatMonthLabel(monthStr: string): string {
+  return dayKey(`${monthStr}-01`).toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    month: "long",
+    year: "numeric",
+  });
+}
+
+// Labels a day key ("Mon, Dec 1").
 export function formatDateLabel(date: Date): string {
   return date.toLocaleDateString("en-US", {
+    timeZone: "UTC",
     weekday: "short",
     month: "short",
     day: "numeric",

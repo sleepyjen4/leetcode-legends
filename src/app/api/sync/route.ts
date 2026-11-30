@@ -1,12 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
-import { syncAllFriends, syncRecentDays, GROUP_TIMEZONE } from "@/lib/scoring";
-import { todayInTimezone, addDays } from "@/lib/date";
-import { notifyIfNeeded } from "@/lib/notify";
+import { prisma } from "@/lib/db";
+import {
+  syncAllFriends,
+  syncRecentDays,
+  latestFinishedDay,
+} from "@/lib/scoring";
+import { isDateStr } from "@/lib/date";
+import { notifySummaryIfNeeded } from "@/lib/notify";
 
 export const dynamic = "force-dynamic";
 
 // GET is what Vercel Cron hits daily. If CRON_SECRET is set, require it as a
-// bearer token so randoms can't trigger syncs (or the Discord/Slack post)
+// bearer token so randoms can't trigger syncs (or the Discord post)
 // off-schedule. This is also the only path that posts the daily webhook
 // notification — the dashboard's "Sync now" button calls syncRecentDays
 // directly as a server action (see actions.ts) and never hits this route, so
@@ -20,41 +25,63 @@ export async function GET(req: NextRequest) {
   }
 
   const dateParam = req.nextUrl.searchParams.get("date");
-  const result = await runSync(dateParam);
-  if ("error" in result) {
-    return NextResponse.json(result, { status: 500 });
-  }
+  if (dateParam) return backfill(dateParam);
 
-  // Only notify for the standard daily flow, not a manual ?date= backfill.
-  if (!dateParam && "yesterday" in result) {
-    const today = todayInTimezone(GROUP_TIMEZONE);
-    const yesterdayStr = addDays(today, -1);
-    await notifyIfNeeded(yesterdayStr, result.yesterday.results);
-  }
+  try {
+    // Everyone gets their own today + yesterday re-synced. The summary is for
+    // the latest day that has ended for *everyone* — with friends overseas
+    // that can be a day behind the group's own "yesterday".
+    const friends = await prisma.friend.findMany();
+    const summaryDay = latestFinishedDay(friends);
+    const synced = await syncRecentDays([summaryDay]);
+    await notifySummaryIfNeeded(summaryDay, synced);
 
-  return NextResponse.json(result);
+    return NextResponse.json({
+      summaryDay,
+      results: synced.map(({ friend, today, days, error }) => ({
+        friend: friend.name,
+        today,
+        error,
+        days: Object.fromEntries(days),
+      })),
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: (err as Error).message },
+      { status: 500 },
+    );
+  }
 }
 
 // POST is available for manual/scripted syncs (e.g. backfilling a specific
-// ?date=) but nothing in the UI calls it — the dashboard uses a server
-// action instead. Never sends the webhook notification.
+// ?date=) but nothing in the UI calls it. Never sends the webhook notification.
 export async function POST(req: NextRequest) {
   const dateParam = req.nextUrl.searchParams.get("date");
-  const result = await runSync(dateParam);
-  return "error" in result
-    ? NextResponse.json(result, { status: 500 })
-    : NextResponse.json(result);
+  if (dateParam) return backfill(dateParam);
+  try {
+    const synced = await syncRecentDays();
+    return NextResponse.json({ synced: synced.length });
+  } catch (err) {
+    return NextResponse.json(
+      { error: (err as Error).message },
+      { status: 500 },
+    );
+  }
 }
 
-async function runSync(dateParam: string | null) {
-  const today = todayInTimezone(GROUP_TIMEZONE);
-
+async function backfill(dateParam: string) {
+  if (!isDateStr(dateParam)) {
+    return NextResponse.json(
+      { error: "date must be YYYY-MM-DD" },
+      { status: 400 },
+    );
+  }
   try {
-    // An explicit ?date= is for manual backfilling of a specific day. The
-    // default path (used by Vercel Cron) re-syncs both today and yesterday
-    // — see syncRecentDays for why.
-    return dateParam ? await syncAllFriends(dateParam) : await syncRecentDays(today);
+    return NextResponse.json(await syncAllFriends(dateParam));
   } catch (err) {
-    return { error: (err as Error).message };
+    return NextResponse.json(
+      { error: (err as Error).message },
+      { status: 500 },
+    );
   }
 }
