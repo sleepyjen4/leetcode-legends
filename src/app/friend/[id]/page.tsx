@@ -10,6 +10,7 @@ import {
   todayInTimezone,
   formatDateLabel,
   dayKeyToStr,
+  isDayKey,
   deadlineFor,
   addMonths,
   isMonthStr,
@@ -75,11 +76,15 @@ export default async function FriendPage({
   );
   const daysOff = new Set(daysOffMap.keys());
 
-  const stats = computeFriendStats(friend.results, todayStr, daysOff);
+  // Days up to today only, and only proper day keys (see isDayKey).
+  const results = friend.results.filter(
+    (r) => isDayKey(r.date) && dayKeyToStr(r.date) <= todayStr,
+  );
+  const stats = computeFriendStats(results, todayStr, daysOff);
   const { owed, currentStreak } = stats;
   const doneToday = stats.todayResult?.metGoal ?? false;
 
-  const allSlugs = friend.results.flatMap((r) => r.problemSlugs);
+  const allSlugs = results.flatMap((r) => r.problemSlugs);
   const allDifficulties = await prisma.problemCache.findMany({
     where: { titleSlug: { in: [...new Set(allSlugs)] } },
   });
@@ -103,7 +108,7 @@ export default async function FriendPage({
       ? requestedMonth
       : currentMonth;
   const calendarDays = new Map<string, CalendarDay>(
-    friend.results.map((r) => [dayKeyToStr(r.date), r]),
+    results.map((r) => [dayKeyToStr(r.date), r]),
   );
 
   // Study plan progress
@@ -143,12 +148,12 @@ export default async function FriendPage({
 
   const totalPages = Math.max(
     1,
-    Math.ceil(friend.results.length / DAYS_PER_PAGE),
+    Math.ceil(results.length / DAYS_PER_PAGE),
   );
   const page = Number.isInteger(pageNum)
     ? Math.min(Math.max(pageNum, 1), totalPages)
     : 1;
-  const pageResults = friend.results.slice(
+  const pageResults = results.slice(
     (page - 1) * DAYS_PER_PAGE,
     page * DAYS_PER_PAGE,
   );
@@ -370,7 +375,7 @@ export default async function FriendPage({
         Day log
       </h2>
 
-      {friend.results.length === 0 ? (
+      {results.length === 0 ? (
         <p
           className="rise-in font-mono text-sm text-text-muted"
           style={{ animationDelay: "120ms" }}

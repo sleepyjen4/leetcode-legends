@@ -5,11 +5,14 @@ import { redirect } from "next/navigation";
 import { prisma } from "./db";
 import {
   syncRecentDays,
+  syncFriend,
+  clearFutureDays,
   friendToday,
   GROUP_TIMEZONE,
   MAX_DAYS_OFF_PER_MONTH,
 } from "./scoring";
 import {
+  addDays,
   addMonths,
   dayKey,
   isDateStr,
@@ -54,8 +57,9 @@ export async function addFriend(formData: FormData) {
 
 export async function updateFriend(friendId: string, formData: FormData) {
   const discordId = String(formData.get("discordId") ?? "").trim();
+  const before = await prisma.friend.findUnique({ where: { id: friendId } });
 
-  await prisma.friend.update({
+  const friend = await prisma.friend.update({
     where: { id: friendId },
     data: {
       discordId: discordId || null,
@@ -63,6 +67,18 @@ export async function updateFriend(friendId: string, formData: FormData) {
       inDailyChallenge: formData.get("inDailyChallenge") === "on",
     },
   });
+
+  // New timezone: today/yesterday mean different hours now, so clear any days
+  // that are in their future and re-score the last two straight away.
+  if (before && before.timezone !== friend.timezone) {
+    const today = friendToday(friend);
+    await clearFutureDays(friend.id, today);
+    try {
+      await syncFriend(friend, [addDays(today, -1), today]);
+    } catch {
+      // LeetCode unreachable — the next sync will catch up.
+    }
+  }
   revalidateAll();
 }
 

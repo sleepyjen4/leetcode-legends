@@ -14,6 +14,7 @@ import {
   addDays,
   dayKey,
   dayKeyToStr,
+  isDayKey,
   todayInTimezone,
   isValidTimezone,
 } from "./date";
@@ -217,17 +218,27 @@ export async function syncRecentDays(
   for (const friend of friends) {
     const today = friendToday(friend);
     try {
-      const days = await syncFriend(friend, [
-        addDays(today, -1),
-        today,
-        ...extraDates,
-      ]);
+      await clearFutureDays(friend.id, today);
+      // Never score a day that hasn't started yet for this friend.
+      const days = await syncFriend(
+        friend,
+        [addDays(today, -1), today, ...extraDates].filter((d) => d <= today),
+      );
       out.push({ friend, today, days });
     } catch (err) {
       out.push({ friend, today, days: new Map(), error: (err as Error).message });
     }
   }
   return out;
+}
+
+// Drops results dated after the friend's own today. They can only exist if the
+// friend moved to a timezone further west after those days were scored
+// (e.g. Sydney -> London), and would otherwise show as "missed" future days.
+export async function clearFutureDays(friendId: string, today: string) {
+  await prisma.dailyResult.deleteMany({
+    where: { friendId, date: { gt: dayKey(today) } },
+  });
 }
 
 // Backfill a specific calendar date for everyone (each in their own timezone).
@@ -279,8 +290,13 @@ export function computeFriendStats<R extends ResultLike>(
   todayStr: string,
   daysOff: Set<string> = new Set(),
 ): FriendStats<R> {
+  // Only real day keys up to today count (see isDayKey / clearFutureDays).
   const byDate = new Map<string, R>();
-  for (const r of results) byDate.set(dayKeyToStr(r.date), r);
+  for (const r of results) {
+    if (!isDayKey(r.date)) continue;
+    const d = dayKeyToStr(r.date);
+    if (d <= todayStr) byDate.set(d, r);
+  }
 
   const todayResult = byDate.get(todayStr);
 
