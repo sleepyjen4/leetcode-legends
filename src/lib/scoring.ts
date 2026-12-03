@@ -3,11 +3,13 @@ import { prisma } from "./db";
 import {
   fetchProblemDifficulties,
   fetchRecentAcSubmissions,
+  fetchSolvedCounts,
   POINTS_BY_DIFFICULTY,
   DAILY_GOAL_POINTS,
   DEBT_PER_MISSED_DAY,
   type RecentAcSubmission,
   type ProblemDifficulty,
+  type SolvedCounts,
 } from "./leetcode";
 import {
   zonedMidnightUtc,
@@ -79,11 +81,115 @@ export async function difficultiesFor(
   return difficulties;
 }
 
+const DIFFICULTIES: ProblemDifficulty[] = ["Easy", "Medium", "Hard"];
+
+export interface JudgedSolve {
+  titleSlug: string;
+  at: Date;
+  difficulty: ProblemDifficulty;
+}
+
+export interface SolveAllocation {
+  notNew: Set<string>; // problems that were claimed as new but weren't (e.g. re-solves)
+  restore: Set<string>; // problems that were previously marked as not new but now can be counted again
+  credited: SolvedCounts;
+}
+
+export function allocateNewSolves(
+  credited: SolvedCounts,
+  current: SolvedCounts,
+  fresh: JudgedSolve[],
+  excluded: JudgedSolve[],
+): SolveAllocation {
+  const notNew = new Set<string>();
+  const restore = new Set<string>();
+  const next = { ...credited };
+  for (const d of DIFFICULTIES) {
+    const budget = current[d] - credited[d];
+    const claims = fresh
+      .filter((s) => s.difficulty === d)
+      .sort((a, b) => a.at.getTime() - b.at.getTime());
+    if (budget < 0) {
+      // The profile count went down (LeetCode removed a problem?): start
+      // counting again from here.
+      next[d] = current[d];
+      continue;
+    }
+    const used = Math.min(claims.length, budget);
+    for (const s of claims.slice(used)) notNew.add(s.titleSlug);
+    const giveBack = excluded
+      .filter((s) => s.difficulty === d)
+      .sort((a, b) => b.at.getTime() - a.at.getTime())
+      .slice(0, budget - used);
+    for (const s of giveBack) restore.add(s.titleSlug);
+    next[d] = credited[d] + used + giveBack.length;
+  }
+  return { notNew, restore, credited: next };
+}
+
+// Looks up what allocateNewSolves needs for one friend. `fresh` are problems
+// we're seeing for the first time this sync.
+async function judgeFreshSolves(
+  friendId: string,
+  fresh: [titleSlug: string, at: Date][],
+  current: SolvedCounts,
+): Promise<SolveAllocation> {
+  const friend = await prisma.friend.findUnique({
+    where: { id: friendId },
+    select: { solvedEasy: true, solvedMedium: true, solvedHard: true },
+  });
+  if (
+    friend?.solvedEasy == null ||
+    friend.solvedMedium == null ||
+    friend.solvedHard == null
+  ) {
+    return { notNew: new Set(), restore: new Set(), credited: current };
+  }
+  const credited: SolvedCounts = {
+    Easy: friend.solvedEasy,
+    Medium: friend.solvedMedium,
+    Hard: friend.solvedHard,
+  };
+
+  const withDifficulty = async (rows: [string, Date][]) => {
+    const difficulties = await difficultiesFor(rows.map(([slug]) => slug));
+    // A problem with no known difficulty can't be checked, so it just counts.
+    return rows.flatMap(([titleSlug, at]) => {
+      const difficulty = difficulties.get(titleSlug);
+      return difficulty ? [{ titleSlug, at, difficulty }] : [];
+    });
+  };
+  const freshSolves = await withDifficulty(fresh);
+
+  // Earlier re-solves only matter when there's leftover budget to give back.
+  const leftover = DIFFICULTIES.some(
+    (d) =>
+      current[d] - credited[d] >
+      freshSolves.filter((s) => s.difficulty === d).length,
+  );
+  const excluded = leftover
+    ? await withDifficulty(
+        (
+          await prisma.solvedProblem.findMany({
+            where: { friendId, countsAsNew: false },
+            orderBy: { firstAcceptedAt: "desc" },
+            take: 50,
+          })
+        ).map((r) => [r.titleSlug, r.firstAcceptedAt]),
+      )
+    : [];
+
+  return allocateNewSolves(credited, current, freshSolves, excluded);
+}
+
 // Stores the earliest accepted timestamp seen per problem. On conflict we keep
-// the older timestamp, so a later re-submission never overwrites it.
+// the older timestamp, so a later re-submission never overwrites it. With the
+// friend's profile counts, problems seen for the first time are also checked
+// for re-solves; without them (that query failed) they're trusted.
 async function recordFirstAccepted(
   friendId: string,
   submissions: RecentAcSubmission[],
+  counts: SolvedCounts | null,
 ): Promise<void> {
   const earliest = new Map<string, Date>();
   for (const s of submissions) {
@@ -91,19 +197,58 @@ async function recordFirstAccepted(
     const prev = earliest.get(s.titleSlug);
     if (!prev || ts < prev) earliest.set(s.titleSlug, ts);
   }
-  if (earliest.size === 0) return;
 
-  const rows = Prisma.join(
-    Array.from(earliest.entries()).map(
-      ([titleSlug, ts]) => Prisma.sql`(${friendId}, ${titleSlug}, ${ts})`,
-    ),
-  );
-  await prisma.$executeRaw`
-    INSERT INTO "SolvedProblem" ("friendId", "titleSlug", "firstAcceptedAt")
-    VALUES ${rows}
-    ON CONFLICT ("friendId", "titleSlug")
-    DO UPDATE SET "firstAcceptedAt" = LEAST("SolvedProblem"."firstAcceptedAt", EXCLUDED."firstAcceptedAt")
-  `;
+  let allocation: SolveAllocation | null = null;
+  if (counts) {
+    const known = new Set(
+      (
+        await prisma.solvedProblem.findMany({
+          where: { friendId, titleSlug: { in: [...earliest.keys()] } },
+          select: { titleSlug: true },
+        })
+      ).map((r) => r.titleSlug),
+    );
+    const fresh = [...earliest].filter(([slug]) => !known.has(slug));
+    allocation = await judgeFreshSolves(friendId, fresh, counts);
+  }
+
+  const writes: Prisma.PrismaPromise<unknown>[] = [];
+  if (earliest.size > 0) {
+    const rows = Prisma.join(
+      Array.from(earliest.entries()).map(
+        ([titleSlug, ts]) =>
+          Prisma.sql`(${friendId}, ${titleSlug}, ${ts}, ${!allocation?.notNew.has(titleSlug)})`,
+      ),
+    );
+    // countsAsNew is only set on insert: a known problem keeps its verdict.
+    writes.push(prisma.$executeRaw`
+      INSERT INTO "SolvedProblem" ("friendId", "titleSlug", "firstAcceptedAt", "countsAsNew")
+      VALUES ${rows}
+      ON CONFLICT ("friendId", "titleSlug")
+      DO UPDATE SET "firstAcceptedAt" = LEAST("SolvedProblem"."firstAcceptedAt", EXCLUDED."firstAcceptedAt")
+    `);
+  }
+  if (allocation) {
+    if (allocation.restore.size > 0) {
+      writes.push(
+        prisma.solvedProblem.updateMany({
+          where: { friendId, titleSlug: { in: [...allocation.restore] } },
+          data: { countsAsNew: true },
+        }),
+      );
+    }
+    writes.push(
+      prisma.friend.update({
+        where: { id: friendId },
+        data: {
+          solvedEasy: allocation.credited.Easy,
+          solvedMedium: allocation.credited.Medium,
+          solvedHard: allocation.credited.Hard,
+        },
+      }),
+    );
+  }
+  if (writes.length > 0) await prisma.$transaction(writes);
 }
 
 export interface SyncResult {
@@ -129,11 +274,13 @@ async function scoreFriendDay(
   const dayEnd = zonedMidnightUtc(addDays(dateStr, 1), tz);
 
   // Only problems whose *first* accepted submission fell on this day count,
-  // so re-solving an old problem never moves it to a new day.
+  // so re-solving an old problem never moves it to a new day, and re-solves
+  // of problems from before we tracked them don't count at all.
   const solvedToday = await prisma.solvedProblem.findMany({
     where: {
       friendId: friend.id,
       firstAcceptedAt: { gte: dayStart, lt: dayEnd },
+      countsAsNew: true,
     },
     orderBy: { firstAcceptedAt: "asc" },
   });
@@ -145,10 +292,13 @@ async function scoreFriendDay(
   const problemSlugs: string[] = [];
   for (const { titleSlug: slug } of solvedToday) {
     const difficulty = difficulties.get(slug);
+    // A slug LeetCode can't resolve (e.g. a renamed or removed problem) scores
+    // as an Easy instead of blocking the person's whole day. It isn't cached,
+    // so it's looked up again next sync.
     if (!difficulty) {
-      throw new Error(`No difficulty found for problem "${slug}"`);
+      console.warn(`No difficulty for "${slug}"; scoring it as 1 point`);
     }
-    pointsEarned += POINTS_BY_DIFFICULTY[difficulty] ?? 1;
+    pointsEarned += difficulty ? POINTS_BY_DIFFICULTY[difficulty] : 1;
     problemSlugs.push(slug);
   }
 
@@ -181,7 +331,18 @@ export async function syncFriend(
     friend.leetcodeUsername,
     50,
   );
-  await recordFirstAccepted(friend.id, submissions);
+  // Fetched after the submissions, so anything in that list is already in
+  // these counts (see allocateNewSolves). If this fails, scoring still goes
+  // ahead, just without the re-solve check this time.
+  const counts = await fetchSolvedCounts(friend.leetcodeUsername).catch(
+    (err: Error) => {
+      console.warn(
+        `Skipping re-solve check for ${friend.leetcodeUsername}: ${err.message}`,
+      );
+      return null;
+    },
+  );
+  await recordFirstAccepted(friend.id, submissions, counts);
 
   const days = new Map<string, SyncResult>();
   for (const dateStr of [...new Set(dateStrs)].sort()) {
@@ -226,7 +387,12 @@ export async function syncRecentDays(
       );
       out.push({ friend, today, days });
     } catch (err) {
-      out.push({ friend, today, days: new Map(), error: (err as Error).message });
+      out.push({
+        friend,
+        today,
+        days: new Map(),
+        error: (err as Error).message,
+      });
     }
   }
   return out;

@@ -15,6 +15,9 @@ model Friend {
   discordId        String? // Discord user snowflake, for @mentioning them in reminders. Optional.
   timezone         String? // IANA zone their day is scored in (deadline = their local midnight). Null = GROUP_TIMEZONE.
   inDailyChallenge Boolean       @default(true) // false = tracked (calendar, study plans) but no daily $ goal
+  solvedEasy       Int?
+  solvedMedium     Int?
+  solvedHard       Int?
   createdAt        DateTime      @default(now())
   results          DailyResult[]
   solvedProblems   SolvedProblem[]
@@ -29,6 +32,7 @@ model SolvedProblem {
   friend          Friend   @relation(fields: [friendId], references: [id], onDelete: Cascade)
   titleSlug       String
   firstAcceptedAt DateTime
+  countsAsNew     Boolean  @default(true) // false = a re-solve of a problem they'd solved before we started tracking them: no points
 
   @@id([friendId, titleSlug])
 }

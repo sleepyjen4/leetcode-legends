@@ -131,6 +131,7 @@ export async function loadPlan(planId: string) {
       ? prisma.solvedProblem.findMany({
           where: {
             friendId: { in: memberIds },
+            countsAsNew: true, // weekly targets are for *new* problems
             firstAcceptedAt: {
               gte: dayKey(addDays(starts.sort()[0], -1)),
               lt: dayKey(addDays(dues.sort().at(-1)!, 2)),

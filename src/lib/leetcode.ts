@@ -1,5 +1,18 @@
 const LEETCODE_GRAPHQL_URL = "https://leetcode.com/graphql";
 
+// LeetCode rejects some requests that don't look like they come from a browser.
+const BROWSER_HEADERS = {
+  "Content-Type": "application/json",
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  Referer: "https://leetcode.com/problemset/",
+  Origin: "https://leetcode.com",
+};
+
+// Friends sync one after another, so one hung request would otherwise stall
+// the whole sync until the serverless function itself times out.
+const REQUEST_TIMEOUT_MS = 10_000;
+
 export interface RecentAcSubmission {
   titleSlug: string;
   timestamp: string;
@@ -19,9 +32,10 @@ export async function fetchRecentAcSubmissions(
   `;
   const res = await fetch(LEETCODE_GRAPHQL_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: BROWSER_HEADERS,
     body: JSON.stringify({ query, variables: { username, limit } }),
     cache: "no-store",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(
@@ -39,18 +53,66 @@ export async function fetchRecentAcSubmissions(
 
 export type ProblemDifficulty = "Easy" | "Medium" | "Hard";
 
+export type SolvedCounts = Record<ProblemDifficulty, number>;
+
+// How many distinct problems of each difficulty the user has ever solved, as
+// shown on their LeetCode profile. Re-solving a problem doesn't change it,
+// which is what lets the sync tell a new solve from a re-solve.
+export async function fetchSolvedCounts(
+  username: string,
+): Promise<SolvedCounts> {
+  const query = `
+    query solvedCounts($username: String!) {
+      matchedUser(username: $username) {
+        submitStats { acSubmissionNum { difficulty count } }
+      }
+    }
+  `;
+  const res = await fetch(LEETCODE_GRAPHQL_URL, {
+    method: "POST",
+    headers: BROWSER_HEADERS,
+    body: JSON.stringify({ query, variables: { username } }),
+    cache: "no-store",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(
+      `LeetCode profile query returned ${res.status} for user "${username}"`,
+    );
+  }
+  const json = await res.json();
+  const rows: { difficulty: string; count: number }[] | undefined =
+    json.data?.matchedUser?.submitStats?.acSubmissionNum;
+  if (!rows) {
+    throw new Error(
+      `LeetCode profile query failed for user "${username}": ${JSON.stringify(json.errors)}`,
+    );
+  }
+  const counts: Partial<SolvedCounts> = {};
+  for (const { difficulty, count } of rows) {
+    if (
+      (difficulty === "Easy" ||
+        difficulty === "Medium" ||
+        difficulty === "Hard") &&
+      Number.isInteger(count)
+    ) {
+      counts[difficulty] = count;
+    }
+  }
+  if (
+    counts.Easy === undefined ||
+    counts.Medium === undefined ||
+    counts.Hard === undefined
+  ) {
+    throw new Error(`LeetCode profile query for "${username}" is missing counts`);
+  }
+  return counts as SolvedCounts;
+}
+
 interface ProblemDifficultiesResponse {
   data?: Record<string, { difficulty: string } | null>;
   errors?: unknown;
 }
-
-const BROWSER_HEADERS = {
-  "Content-Type": "application/json",
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-  Referer: "https://leetcode.com/problemset/",
-  Origin: "https://leetcode.com",
-};
 
 export async function fetchProblemDifficulties(
   titleSlugs: string[],
@@ -74,6 +136,7 @@ export async function fetchProblemDifficulties(
     headers: BROWSER_HEADERS,
     body: JSON.stringify({ query, variables }),
     cache: "no-store",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`LeetCode problems query returned ${res.status}`);
