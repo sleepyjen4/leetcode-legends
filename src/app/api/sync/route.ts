@@ -7,22 +7,19 @@ import {
 } from "@/lib/scoring";
 import { isDateStr } from "@/lib/date";
 import { notifySummaryIfNeeded } from "@/lib/notify";
+import { rejectUnlessCron } from "@/lib/cron-auth";
 
 export const dynamic = "force-dynamic";
 
-// GET is what Vercel Cron hits daily. If CRON_SECRET is set, require it as a
-// bearer token so randoms can't trigger syncs (or the Discord post)
+// GET is what Vercel Cron hits daily. Both GET and POST need CRON_SECRET (see
+// cron-auth.ts) so randoms can't trigger syncs (or the Discord post)
 // off-schedule. This is also the only path that posts the daily webhook
 // notification — the dashboard's "Sync now" button calls syncRecentDays
 // directly as a server action (see actions.ts) and never hits this route, so
 // clicking it repeatedly during the day never spams the group chat.
 export async function GET(req: NextRequest) {
-  if (process.env.CRON_SECRET) {
-    const auth = req.headers.get("authorization");
-    if (auth !== `Bearer ${process.env.CRON_SECRET}`) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-  }
+  const denied = rejectUnlessCron(req);
+  if (denied) return denied;
 
   const dateParam = req.nextUrl.searchParams.get("date");
   if (dateParam) return backfill(dateParam);
@@ -56,6 +53,9 @@ export async function GET(req: NextRequest) {
 // POST is available for manual/scripted syncs (e.g. backfilling a specific
 // ?date=) but nothing in the UI calls it. Never sends the webhook notification.
 export async function POST(req: NextRequest) {
+  const denied = rejectUnlessCron(req);
+  if (denied) return denied;
+
   const dateParam = req.nextUrl.searchParams.get("date");
   if (dateParam) return backfill(dateParam);
   try {

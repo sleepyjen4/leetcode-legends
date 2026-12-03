@@ -4,18 +4,15 @@ import {
   notifyRemindersIfNeeded,
   notifyStudyDeadlinesIfNeeded,
 } from "@/lib/notify";
+import { rejectUnlessCron } from "@/lib/cron-auth";
 
 export const dynamic = "force-dynamic";
 
 // Safe to run as often as you like (e.g. hourly): each person is reminded at
 // most once per day of theirs, and each study-plan deadline at most once a day.
 export async function GET(req: NextRequest) {
-  if (process.env.CRON_SECRET) {
-    const auth = req.headers.get("authorization");
-    if (auth !== `Bearer ${process.env.CRON_SECRET}`) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-  }
+  const denied = rejectUnlessCron(req);
+  if (denied) return denied;
 
   try {
     const synced = await syncRecentDays();
