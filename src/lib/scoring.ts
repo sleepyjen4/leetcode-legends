@@ -433,6 +433,48 @@ export function latestFinishedDay(
   return addDays(earliestToday, -1);
 }
 
+// A pause is a run of day keys with no daily $ goal (see the Pause model).
+// endDate is inclusive; null means "until they resume".
+export interface PauseLike {
+  startDate: Date;
+  endDate: Date | null;
+}
+
+export function pauseOn<P extends PauseLike>(
+  pauses: P[],
+  dateStr: string,
+): P | undefined {
+  return pauses.find(
+    (p) =>
+      dayKeyToStr(p.startDate) <= dateStr &&
+      (p.endDate === null || dateStr <= dayKeyToStr(p.endDate)),
+  );
+}
+
+// Every paused date up to `uptoStr` (inclusive).
+export function pausedDates(pauses: PauseLike[], uptoStr: string): Set<string> {
+  const out = new Set<string>();
+  for (const p of pauses) {
+    const end =
+      p.endDate === null || dayKeyToStr(p.endDate) > uptoStr
+        ? uptoStr
+        : dayKeyToStr(p.endDate);
+    for (let d = dayKeyToStr(p.startDate); d <= end; d = addDays(d, 1)) {
+      out.add(d);
+    }
+  }
+  return out;
+}
+
+export function currentPause<P extends PauseLike>(
+  pauses: P[],
+  todayStr: string,
+): P | undefined {
+  return pauses.find(
+    (p) => p.endDate === null || dayKeyToStr(p.endDate) >= todayStr,
+  );
+}
+
 interface ResultLike {
   date: Date;
   metGoal: boolean;
@@ -479,7 +521,7 @@ export function computeFriendStats<R extends ResultLike>(
 
   const met = (d: string) => byDate.get(d)?.metGoal === true;
 
-  // Days off neither extend nor break a streak.
+  // Days off and paused days (neither extend nor break a streak)
   let currentStreak = 0;
   let cursor = met(todayStr) ? todayStr : addDays(todayStr, -1);
   while (met(cursor) || daysOff.has(cursor)) {

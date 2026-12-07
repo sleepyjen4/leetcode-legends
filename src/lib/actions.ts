@@ -7,7 +7,9 @@ import {
   syncRecentDays,
   syncFriend,
   clearFutureDays,
+  currentPause,
   friendToday,
+  pauseOn,
   GROUP_TIMEZONE,
   MAX_DAYS_OFF_PER_MONTH,
 } from "./scoring";
@@ -15,6 +17,7 @@ import {
   addDays,
   addMonths,
   dayKey,
+  dayKeyToStr,
   isDateStr,
   isValidTimezone,
   monthOf,
@@ -36,7 +39,9 @@ function revalidateAll() {
 
 export async function addFriend(formData: FormData) {
   const name = String(formData.get("name") ?? "").trim();
-  const leetcodeUsername = String(formData.get("leetcodeUsername") ?? "").trim();
+  const leetcodeUsername = String(
+    formData.get("leetcodeUsername") ?? "",
+  ).trim();
   const discordId = String(formData.get("discordId") ?? "").trim();
 
   if (!name || !leetcodeUsername) {
@@ -107,7 +112,9 @@ function noticeRedirect(friendId: string, notice: string): never {
 
 export async function addDayOff(friendId: string, formData: FormData) {
   const dateStr = String(formData.get("date") ?? "");
-  const reason = String(formData.get("reason") ?? "").trim().slice(0, 120);
+  const reason = String(formData.get("reason") ?? "")
+    .trim()
+    .slice(0, 120);
 
   const friend = await prisma.friend.findUnique({ where: { id: friendId } });
   if (!friend) noticeRedirect(friendId, "Friend not found.");
@@ -119,11 +126,18 @@ export async function addDayOff(friendId: string, formData: FormData) {
   if (dateStr < friendToday(friend))
     noticeRedirect(friendId, "Days off can only be taken for today or later.");
 
+  const pauses = await prisma.pause.findMany({ where: { friendId } });
+  if (pauseOn(pauses, dateStr))
+    noticeRedirect(friendId, "The bet's already paused that day.");
+
   const month = monthOf(dateStr);
   const usedThisMonth = await prisma.dayOff.count({
     where: {
       friendId,
-      date: { gte: dayKey(`${month}-01`), lt: dayKey(`${addMonths(month, 1)}-01`) },
+      date: {
+        gte: dayKey(`${month}-01`),
+        lt: dayKey(`${addMonths(month, 1)}-01`),
+      },
     },
   });
   if (usedThisMonth >= MAX_DAYS_OFF_PER_MONTH)
@@ -149,6 +163,106 @@ export async function removeDayOff(friendId: string, dateStr: string) {
   await prisma.dayOff.deleteMany({
     where: { friendId, date: dayKey(dateStr) },
   });
+  revalidatePath("/");
+  revalidatePath("/friend/[id]", "page");
+}
+
+// Pausing the bet: a run of days with no $ goal. Like days off, never
+// backdated, and days that are already paused stay paused.
+function readOptionalDate(formData: FormData, name: string): string | null {
+  const value = String(formData.get(name) ?? "").trim();
+  return value === "" ? null : value;
+}
+
+export async function pauseBet(friendId: string, formData: FormData) {
+  const start = String(formData.get("start") ?? "");
+  const end = readOptionalDate(formData, "end");
+  const reason = String(formData.get("reason") ?? "")
+    .trim()
+    .slice(0, 120);
+
+  const friend = await prisma.friend.findUnique({
+    where: { id: friendId },
+    include: { pauses: true },
+  });
+  if (!friend) noticeRedirect(friendId, "Friend not found.");
+  if (!isDateStr(start)) noticeRedirect(friendId, "Pick a start date.");
+  if (end !== null && !isDateStr(end))
+    noticeRedirect(friendId, "Pick a valid end date.");
+
+  const today = friendToday(friend);
+  if (start < today)
+    noticeRedirect(friendId, "A pause can only start today or later.");
+  if (end !== null && end < start)
+    noticeRedirect(friendId, "The pause can't end before it starts.");
+  if (currentPause(friend.pauses, today))
+    noticeRedirect(
+      friendId,
+      "You're already paused. Change that pause's end date instead.",
+    );
+
+  await prisma.pause.create({
+    data: {
+      friendId,
+      startDate: dayKey(start),
+      endDate: end === null ? null : dayKey(end),
+      reason: reason || null,
+    },
+  });
+  revalidatePath("/");
+  revalidatePath("/friend/[id]", "page");
+}
+
+export async function changePauseEnd(
+  friendId: string,
+  pauseId: string,
+  formData: FormData,
+) {
+  const end = readOptionalDate(formData, "end");
+
+  const friend = await prisma.friend.findUnique({ where: { id: friendId } });
+  const pause = await prisma.pause.findFirst({
+    where: { id: pauseId, friendId },
+  });
+  if (!friend || !pause) noticeRedirect(friendId, "Pause not found.");
+  if (end !== null && !isDateStr(end))
+    noticeRedirect(friendId, "Pick a valid end date.");
+
+  const today = friendToday(friend);
+  // Finished pauses are history: shortening one would create a debt after the fact.
+  if (pause.endDate !== null && dayKeyToStr(pause.endDate) < today)
+    noticeRedirect(friendId, "That pause is already over.");
+  if (end !== null && end < today)
+    noticeRedirect(friendId, "A pause can't end before today.");
+  if (end !== null && end < dayKeyToStr(pause.startDate))
+    noticeRedirect(friendId, "The pause can't end before it starts.");
+
+  await prisma.pause.update({
+    where: { id: pause.id },
+    data: { endDate: end === null ? null : dayKey(end) },
+  });
+  revalidatePath("/");
+  revalidatePath("/friend/[id]", "page");
+}
+
+export async function resumeBet(friendId: string, pauseId: string) {
+  const friend = await prisma.friend.findUnique({ where: { id: friendId } });
+  const pause = await prisma.pause.findFirst({
+    where: { id: pauseId, friendId },
+  });
+  if (!friend || !pause) return;
+
+  const today = friendToday(friend);
+  if (pause.endDate !== null && dayKeyToStr(pause.endDate) < today) return;
+
+  if (dayKeyToStr(pause.startDate) > today) {
+    await prisma.pause.delete({ where: { id: pause.id } });
+  } else {
+    await prisma.pause.update({
+      where: { id: pause.id },
+      data: { endDate: dayKey(today) },
+    });
+  }
   revalidatePath("/");
   revalidatePath("/friend/[id]", "page");
 }

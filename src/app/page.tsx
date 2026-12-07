@@ -3,12 +3,15 @@ import { prisma } from "@/lib/db";
 import {
   GROUP_TIMEZONE,
   computeFriendStats,
+  currentPause,
   friendTimezone,
+  pausedDates,
 } from "@/lib/scoring";
 import {
   todayInTimezone,
   dayKeyToStr,
   deadlineFor,
+  formatDateLabel,
   localTimeLabel,
 } from "@/lib/date";
 import { DAILY_GOAL_POINTS, DEBT_PER_MISSED_DAY } from "@/lib/leetcode";
@@ -24,7 +27,11 @@ export default async function DashboardPage() {
   const groupToday = todayInTimezone(GROUP_TIMEZONE);
 
   const friendsRaw = await prisma.friend.findMany({
-    include: { results: { orderBy: { date: "desc" } }, daysOff: true },
+    include: {
+      results: { orderBy: { date: "desc" } },
+      daysOff: true,
+      pauses: true,
+    },
     orderBy: { name: "asc" },
   });
 
@@ -46,13 +53,18 @@ export default async function DashboardPage() {
       const tz = friendTimezone(friend);
       const todayStr = todayInTimezone(tz);
       const daysOff = new Set(friend.daysOff.map((d) => dayKeyToStr(d.date)));
+      const paused = pausedDates(friend.pauses, todayStr);
+      // Days off and paused days are both excused: no $, streak kept.
+      const excused = new Set([...daysOff, ...paused]);
       return {
         friend,
         tz,
         todayStr,
         offToday: daysOff.has(todayStr),
+        pausedToday: paused.has(todayStr),
+        pause: currentPause(friend.pauses, todayStr),
         deadline: deadlineFor(todayStr, tz).toISOString(),
-        ...computeFriendStats(friend.results, todayStr, daysOff),
+        ...computeFriendStats(friend.results, todayStr, excused),
       };
     })
     .sort(
@@ -144,6 +156,8 @@ export default async function DashboardPage() {
                 tz,
                 todayStr,
                 offToday,
+                pausedToday,
+                pause,
                 deadline,
                 todayResult,
                 owed,
@@ -151,92 +165,108 @@ export default async function DashboardPage() {
               },
               i,
             ) => {
-            let statusLabel: string;
-            let statusClass: string;
-            let animatePending = false;
-            const showCountdown = !todayResult?.metGoal && !offToday;
-            if (todayResult?.metGoal) {
-              statusLabel = "done";
-              statusClass = "border-legend/40 bg-legend-dim text-legend";
-            } else if (offToday) {
-              statusLabel = "day off";
-              statusClass = "border-rest/40 bg-rest-dim text-rest";
-            } else if (!todayResult) {
-              statusLabel = "awaiting sync";
-              statusClass = "border-border text-text-faint";
-            } else {
-              statusLabel = "in progress";
-              statusClass = "border-pending/40 bg-pending-dim text-pending";
-              animatePending = true;
-            }
+              let statusLabel: string;
+              let statusClass: string;
+              let animatePending = false;
+              const showCountdown =
+                !todayResult?.metGoal && !offToday && !pausedToday;
+              if (todayResult?.metGoal) {
+                statusLabel = "done";
+                statusClass = "border-legend/40 bg-legend-dim text-legend";
+              } else if (offToday) {
+                statusLabel = "day off";
+                statusClass = "border-rest/40 bg-rest-dim text-rest";
+              } else if (pausedToday) {
+                statusLabel = "paused";
+                statusClass = "border-rest/40 bg-rest-dim text-rest";
+              } else if (!todayResult) {
+                statusLabel = "awaiting sync";
+                statusClass = "border-border text-text-faint";
+              } else {
+                statusLabel = "in progress";
+                statusClass = "border-pending/40 bg-pending-dim text-pending";
+                animatePending = true;
+              }
 
-            return (
-              <li
-                key={friend.id}
-                className="rise-in"
-                style={{ animationDelay: `${200 + i * 70}ms` }}
-              >
-                <Link
-                  href={`/friend/${friend.id}`}
-                  className="group flex items-center gap-4 border border-border bg-surface px-4 py-3.5 transition-all hover:border-border-strong hover:bg-surface-hover"
+              return (
+                <li
+                  key={friend.id}
+                  className="rise-in"
+                  style={{ animationDelay: `${200 + i * 70}ms` }}
                 >
-                  <span
-                    className={`hex-badge flex h-9 w-9 shrink-0 items-center justify-center font-display text-sm font-bold ${
-                      i === 0
-                        ? "bg-pending text-bg"
-                        : "bg-white/10 text-text-muted"
-                    }`}
+                  <Link
+                    href={`/friend/${friend.id}`}
+                    className="group flex items-center gap-4 border border-border bg-surface px-4 py-3.5 transition-all hover:border-border-strong hover:bg-surface-hover"
                   >
-                    {i + 1}
-                  </span>
+                    <span
+                      className={`hex-badge flex h-9 w-9 shrink-0 items-center justify-center font-display text-sm font-bold ${
+                        i === 0
+                          ? "bg-pending text-bg"
+                          : "bg-white/10 text-text-muted"
+                      }`}
+                    >
+                      {i + 1}
+                    </span>
 
-                  <div className="min-w-0 flex-1">
-                    <p className="flex items-center gap-2 truncate font-display text-base font-semibold text-text-primary">
-                      {friend.name}
-                      {currentStreak >= 2 && <StreakFlame streak={currentStreak} />}
-                    </p>
-                    <p className="truncate font-mono text-xs text-text-faint">
-                      @{friend.leetcodeUsername}
-                      {tz !== GROUP_TIMEZONE && (
-                        <span title={tz}>
-                          {" "}
-                          · {localTimeLabel(tz)} {tz.split("/").pop()?.replaceAll("_", " ")}
-                          {todayStr !== groupToday && ` (${todayStr.slice(5)})`}
+                    <div className="min-w-0 flex-1">
+                      <p className="flex items-center gap-2 truncate font-display text-base font-semibold text-text-primary">
+                        {friend.name}
+                        {currentStreak >= 2 && (
+                          <StreakFlame streak={currentStreak} />
+                        )}
+                      </p>
+                      <p className="truncate font-mono text-xs text-text-faint">
+                        @{friend.leetcodeUsername}
+                        {tz !== GROUP_TIMEZONE && (
+                          <span title={tz}>
+                            {" "}
+                            · {localTimeLabel(tz)}{" "}
+                            {tz.split("/").pop()?.replaceAll("_", " ")}
+                            {todayStr !== groupToday &&
+                              ` (${todayStr.slice(5)})`}
+                          </span>
+                        )}
+                      </p>
+                      {showCountdown && (
+                        <p className="font-mono text-[11px] text-text-muted">
+                          <Countdown deadline={deadline} />
+                        </p>
+                      )}
+                      {pausedToday && pause && (
+                        <p className="font-mono text-[11px] text-rest">
+                          ⏸ bet paused
+                          {pause.endDate
+                            ? ` till ${formatDateLabel(pause.endDate)}`
+                            : ""}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-3">
+                      {owed > 0 && (
+                        <span className="border border-bounty/40 bg-bounty-dim px-2 py-1 font-mono text-xs font-bold tracking-wide text-bounty">
+                          owes ${owed}
                         </span>
                       )}
-                    </p>
-                    {showCountdown && (
-                      <p className="font-mono text-[11px] text-text-muted">
-                        <Countdown deadline={deadline} />
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-3">
-                    {owed > 0 && (
-                      <span className="border border-bounty/40 bg-bounty-dim px-2 py-1 font-mono text-xs font-bold tracking-wide text-bounty">
-                        owes ${owed}
-                      </span>
-                    )}
-                    <div className="text-right">
-                      <span
-                        className={`inline-block border px-2 py-1 font-mono text-[10px] font-bold tracking-widest uppercase ${statusClass} ${
-                          animatePending ? "pulse-pending" : ""
-                        }`}
-                      >
-                        {statusLabel}
-                      </span>
-                      <p className="mt-1 font-mono text-xs text-text-muted">
-                        {todayResult ? `${todayResult.pointsEarned} pt` : "—"}
-                        {todayResult && todayResult.pointsEarned !== 1
-                          ? "s"
-                          : ""}
-                      </p>
+                      <div className="text-right">
+                        <span
+                          className={`inline-block border px-2 py-1 font-mono text-[10px] font-bold tracking-widest uppercase ${statusClass} ${
+                            animatePending ? "pulse-pending" : ""
+                          }`}
+                        >
+                          {statusLabel}
+                        </span>
+                        <p className="mt-1 font-mono text-xs text-text-muted">
+                          {todayResult ? `${todayResult.pointsEarned} pt` : "—"}
+                          {todayResult && todayResult.pointsEarned !== 1
+                            ? "s"
+                            : ""}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                </Link>
-              </li>
-            );
+                  </Link>
+                </li>
+              );
             },
           )}
         </ul>
@@ -249,10 +279,17 @@ export default async function DashboardPage() {
         const rows = [...members].sort((a, b) => {
           const pa = a.sections.get(week.id)!;
           const pb = b.sections.get(week.id)!;
-          return pct(pb.done, pb.total) - pct(pa.done, pa.total) || a.friend.name.localeCompare(b.friend.name);
+          return (
+            pct(pb.done, pb.total) - pct(pa.done, pa.total) ||
+            a.friend.name.localeCompare(b.friend.name)
+          );
         });
         return (
-          <section key={plan.id} className="rise-in mt-10" style={{ animationDelay: "300ms" }}>
+          <section
+            key={plan.id}
+            className="rise-in mt-10"
+            style={{ animationDelay: "300ms" }}
+          >
             <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="font-display text-sm font-semibold tracking-[0.25em] text-text-muted uppercase">
                 <Link href={`/plans/${plan.id}`} className="hover:text-legend">
@@ -260,7 +297,8 @@ export default async function DashboardPage() {
                 </Link>
               </h2>
               <span className="font-mono text-xs text-text-faint">
-                {wm.status === "upcoming" ? "next" : "this week"}: {week.title} · {weekRangeLabel(wm)}
+                {wm.status === "upcoming" ? "next" : "this week"}: {week.title}{" "}
+                · {weekRangeLabel(wm)}
                 {due && (
                   <>
                     {" · "}
@@ -288,7 +326,10 @@ export default async function DashboardPage() {
                     <span className="text-right font-mono text-[10px] text-text-faint">
                       overall {pct(m.overall.done, m.overall.total)}%
                       {m.overdueWeeks > 0 && (
-                        <span className="text-bounty"> · {m.overdueWeeks} behind</span>
+                        <span className="text-bounty">
+                          {" "}
+                          · {m.overdueWeeks} behind
+                        </span>
                       )}
                     </span>
                   </li>
