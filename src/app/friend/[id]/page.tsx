@@ -32,7 +32,7 @@ import {
   addDayOff,
   removeDayOff,
   pauseBet,
-  changePauseEnd,
+  updatePause,
   resumeBet,
 } from "@/lib/actions";
 import { StreakFlame } from "@/components/StreakFlame";
@@ -375,7 +375,7 @@ export default async function FriendPage({
                   <form
                     action={async (formData: FormData) => {
                       "use server";
-                      await changePauseEnd(friend.id, pause.id, formData);
+                      await updatePause(friend.id, pause.id, formData);
                     }}
                     className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-end"
                   >
@@ -393,11 +393,21 @@ export default async function FriendPage({
                         className="border border-border bg-bg px-2 py-1.5 font-mono text-xs text-text-primary outline-none focus:border-rest"
                       />
                     </label>
+                    <label className="flex flex-1 flex-col gap-1 font-mono text-[10px] tracking-widest text-text-muted uppercase">
+                      Reason (optional)
+                      <input
+                        name="reason"
+                        maxLength={120}
+                        defaultValue={pause.reason ?? ""}
+                        placeholder="Exams, travelling…"
+                        className="border border-border bg-bg px-2 py-1.5 font-mono text-xs text-text-primary outline-none placeholder:text-text-faint focus:border-rest"
+                      />
+                    </label>
                     <button
                       type="submit"
                       className="cursor-pointer border border-rest/40 bg-rest-dim px-4 py-1.5 font-mono text-[10px] font-bold tracking-widest text-rest uppercase"
                     >
-                      change end
+                      save
                     </button>
                   </form>
                   <form

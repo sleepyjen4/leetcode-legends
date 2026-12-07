@@ -213,12 +213,16 @@ export async function pauseBet(friendId: string, formData: FormData) {
   revalidatePath("/friend/[id]", "page");
 }
 
-export async function changePauseEnd(
+// Edits a running or upcoming pause: end date + reason.
+export async function updatePause(
   friendId: string,
   pauseId: string,
   formData: FormData,
 ) {
   const end = readOptionalDate(formData, "end");
+  const reason = String(formData.get("reason") ?? "")
+    .trim()
+    .slice(0, 120);
 
   const friend = await prisma.friend.findUnique({ where: { id: friendId } });
   const pause = await prisma.pause.findFirst({
@@ -239,7 +243,10 @@ export async function changePauseEnd(
 
   await prisma.pause.update({
     where: { id: pause.id },
-    data: { endDate: end === null ? null : dayKey(end) },
+    data: {
+      endDate: end === null ? null : dayKey(end),
+      reason: reason || null,
+    },
   });
   revalidatePath("/");
   revalidatePath("/friend/[id]", "page");
