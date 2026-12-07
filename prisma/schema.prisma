@@ -9,19 +9,20 @@ datasource db {
 }
 
 model Friend {
-  id               String        @id @default(cuid())
+  id               String              @id @default(cuid())
   name             String
-  leetcodeUsername String        @unique
+  leetcodeUsername String              @unique
   discordId        String? // Discord user snowflake, for @mentioning them in reminders. Optional.
   timezone         String? // IANA zone their day is scored in (deadline = their local midnight). Null = GROUP_TIMEZONE.
-  inDailyChallenge Boolean       @default(true) // false = tracked (calendar, study plans) but no daily $ goal
+  inDailyChallenge Boolean             @default(true) // false = tracked (calendar, study plans) but no daily $ goal
   solvedEasy       Int?
   solvedMedium     Int?
   solvedHard       Int?
-  createdAt        DateTime      @default(now())
+  createdAt        DateTime            @default(now())
   results          DailyResult[]
   solvedProblems   SolvedProblem[]
   daysOff          DayOff[]
+  pauses           Pause[]
   studyPlans       StudyPlanMember[]
   taskProgress     StudyTaskProgress[]
 }
@@ -75,6 +76,20 @@ model DayOff {
   createdAt DateTime @default(now())
 
   @@id([friendId, date])
+}
+
+// A stretch of days with no daily $ goal (e.g. during RSP). Solves still sync and
+// show; paused days cost nothing and don't break a streak, like days off.
+model Pause {
+  id        String    @id @default(cuid())
+  friendId  String
+  friend    Friend    @relation(fields: [friendId], references: [id], onDelete: Cascade)
+  startDate DateTime // day key of the first paused day
+  endDate   DateTime? // day key of the last paused day (inclusive); null = until resumed
+  reason    String?
+  createdAt DateTime  @default(now())
+
+  @@index([friendId])
 }
 
 // Study plans (e.g. RSP): ordered sections of LeetCode problems, progress is

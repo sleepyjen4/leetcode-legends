@@ -3,7 +3,9 @@ import { notFound } from "next/navigation";
 import { prisma } from "@/lib/db";
 import {
   computeFriendStats,
+  currentPause,
   friendTimezone,
+  pausedDates,
   MAX_DAYS_OFF_PER_MONTH,
 } from "@/lib/scoring";
 import {
@@ -13,6 +15,7 @@ import {
   isDayKey,
   deadlineFor,
   addMonths,
+  daysInMonth,
   isMonthStr,
   monthOf,
   localTimeLabel,
@@ -24,10 +27,20 @@ import {
   leetcodeProblemUrl,
   slugToTitle,
 } from "@/lib/leetcode";
-import { markDebtPaid, addDayOff, removeDayOff } from "@/lib/actions";
+import {
+  markDebtPaid,
+  addDayOff,
+  removeDayOff,
+  pauseBet,
+  changePauseEnd,
+  resumeBet,
+} from "@/lib/actions";
 import { StreakFlame } from "@/components/StreakFlame";
 import { Countdown } from "@/components/Countdown";
-import { ProgressCalendar, type CalendarDay } from "@/components/ProgressCalendar";
+import {
+  ProgressCalendar,
+  type CalendarDay,
+} from "@/components/ProgressCalendar";
 import { WeekProgress } from "@/components/StudyTodo";
 import { loadPlan, pct } from "@/lib/plans";
 
@@ -62,6 +75,7 @@ export default async function FriendPage({
     include: {
       results: { orderBy: { date: "desc" } },
       daysOff: { orderBy: { date: "asc" } },
+      pauses: { orderBy: { startDate: "asc" } },
       studyPlans: { select: { planId: true } },
     },
   });
@@ -75,12 +89,18 @@ export default async function FriendPage({
     friend.daysOff.map((d) => [dayKeyToStr(d.date), d.reason]),
   );
   const daysOff = new Set(daysOffMap.keys());
+  const paused = pausedDates(friend.pauses, todayStr);
+  const pausedToday = paused.has(todayStr);
+  const pause = currentPause(friend.pauses, todayStr);
+  const pauseStarted = pause ? dayKeyToStr(pause.startDate) <= todayStr : false;
+  // Days off and paused days are both excused: no $, streak kept.
+  const excused = new Set([...daysOff, ...paused]);
 
   // Days up to today only, and only proper day keys (see isDayKey).
   const results = friend.results.filter(
     (r) => isDayKey(r.date) && dayKeyToStr(r.date) <= todayStr,
   );
-  const stats = computeFriendStats(results, todayStr, daysOff);
+  const stats = computeFriendStats(results, todayStr, excused);
   const { owed, currentStreak } = stats;
   const doneToday = stats.todayResult?.metGoal ?? false;
 
@@ -91,7 +111,10 @@ export default async function FriendPage({
   const difficultyBySlug = new Map(
     allDifficulties.map((p) => [p.titleSlug, p.difficulty]),
   );
-  const byDifficulty = { Easy: 0, Medium: 0, Hard: 0 } as Record<string, number>;
+  const byDifficulty = { Easy: 0, Medium: 0, Hard: 0 } as Record<
+    string,
+    number
+  >;
   for (const slug of allSlugs) {
     const d = difficultyBySlug.get(slug);
     if (d) byDifficulty[d] = (byDifficulty[d] ?? 0) + 1;
@@ -110,6 +133,11 @@ export default async function FriendPage({
   const calendarDays = new Map<string, CalendarDay>(
     results.map((r) => [dayKeyToStr(r.date), r]),
   );
+  // Show upcoming paused days in the viewed month too.
+  const calendarPaused = pausedDates(
+    friend.pauses,
+    daysInMonth(monthStr).at(-1)!,
+  );
 
   // Study plan progress
   const plans = (
@@ -117,7 +145,9 @@ export default async function FriendPage({
   ).flatMap((loaded) => {
     const mine = loaded?.members.find((m) => m.friend.id === friend.id);
     if (!loaded || !mine) return [];
-    const week = loaded.current ? mine.sections.get(loaded.current.id) : undefined;
+    const week = loaded.current
+      ? mine.sections.get(loaded.current.id)
+      : undefined;
     return [
       {
         id: loaded.plan.id,
@@ -139,17 +169,16 @@ export default async function FriendPage({
   const href = (next: { month?: string; page?: number }) => {
     const q = new URLSearchParams();
     const m = next.month ?? (monthStr !== currentMonth ? monthStr : undefined);
-    const p = next.page ?? (Number.isInteger(pageNum) && pageNum > 1 ? pageNum : undefined);
+    const p =
+      next.page ??
+      (Number.isInteger(pageNum) && pageNum > 1 ? pageNum : undefined);
     if (m && m !== currentMonth) q.set("month", m);
     if (p && p > 1) q.set("page", String(p));
     const qs = q.toString();
     return qs ? `?${qs}` : `/friend/${friend.id}`;
   };
 
-  const totalPages = Math.max(
-    1,
-    Math.ceil(results.length / DAYS_PER_PAGE),
-  );
+  const totalPages = Math.max(1, Math.ceil(results.length / DAYS_PER_PAGE));
   const page = Number.isInteger(pageNum)
     ? Math.min(Math.max(pageNum, 1), totalPages)
     : 1;
@@ -157,7 +186,6 @@ export default async function FriendPage({
     (page - 1) * DAYS_PER_PAGE,
     page * DAYS_PER_PAGE,
   );
-
 
   return (
     <main className="relative z-10 mx-auto w-full max-w-2xl flex-1 px-5 py-14 sm:py-20">
@@ -181,17 +209,30 @@ export default async function FriendPage({
             @{friend.leetcodeUsername}
           </p>
           <p className="mt-1 font-mono text-xs text-text-muted">
-            {tz.replaceAll("_", " ")} ({utcOffsetLabel(tz)}) · {localTimeLabel(tz)} local
-            {friend.inDailyChallenge && !doneToday && !daysOff.has(todayStr) && (
-              <>
-                {" · "}
-                <Countdown deadline={deadlineFor(todayStr, tz).toISOString()} />
-              </>
-            )}
+            {tz.replaceAll("_", " ")} ({utcOffsetLabel(tz)}) ·{" "}
+            {localTimeLabel(tz)} local
+            {friend.inDailyChallenge &&
+              !doneToday &&
+              !daysOff.has(todayStr) &&
+              !pausedToday && (
+                <>
+                  {" · "}
+                  <Countdown
+                    deadline={deadlineFor(todayStr, tz).toISOString()}
+                  />
+                </>
+              )}
           </p>
           {!friend.inDailyChallenge && (
             <p className="mt-1 font-mono text-[10px] tracking-widest text-text-faint uppercase">
               not in the daily $ challenge
+            </p>
+          )}
+          {friend.inDailyChallenge && pausedToday && pause && (
+            <p className="mt-1 font-mono text-xs text-rest">
+              ⏸ bet paused
+              {pause.endDate ? ` till ${formatDateLabel(pause.endDate)}` : ""}
+              {pause.reason && ` — ${pause.reason}`}
             </p>
           )}
         </div>
@@ -247,6 +288,7 @@ export default async function FriendPage({
           todayStr={todayStr}
           days={calendarDays}
           daysOff={daysOffMap}
+          paused={calendarPaused}
           difficultyBySlug={difficultyBySlug}
           prevHref={href({ month: addMonths(monthStr, -1), page: 1 })}
           nextHref={
@@ -274,20 +316,161 @@ export default async function FriendPage({
                   <span className="text-text-muted">
                     overall {pct(p.overall.done, p.overall.total)}%
                     {p.overdueWeeks > 0 && (
-                      <span className="text-bounty"> · {p.overdueWeeks} behind</span>
+                      <span className="text-bounty">
+                        {" "}
+                        · {p.overdueWeeks} behind
+                      </span>
                     )}
                   </span>
                 </Link>
                 {p.week && p.weekTitle && (
                   <div className="mt-1.5">
-                    <p className="font-mono text-[10px] text-text-faint">{p.weekTitle}</p>
-                    <WeekProgress done={p.week.done} total={p.week.total} className="mt-1" />
+                    <p className="font-mono text-[10px] text-text-faint">
+                      {p.weekTitle}
+                    </p>
+                    <WeekProgress
+                      done={p.week.done}
+                      total={p.week.total}
+                      className="mt-1"
+                    />
                   </div>
                 )}
               </li>
             ))}
           </ul>
         </section>
+      )}
+
+      {friend.inDailyChallenge && (
+        <details
+          className={`group border border-border bg-surface ${
+            MAX_DAYS_OFF_PER_MONTH > 0 ? "mb-3" : "mb-8"
+          }`}
+          open={Boolean(pause)}
+        >
+          <summary className="cursor-pointer list-none px-4 py-3 font-display text-sm font-semibold tracking-[0.2em] text-text-muted uppercase transition-colors hover:text-rest">
+            <span className="mr-1.5 inline-block transition-transform group-open:rotate-90">
+              ▸
+            </span>
+            Pause the bet
+            <span className="ml-2 font-mono text-[10px] tracking-normal normal-case text-text-faint">
+              no ${DEBT_PER_MISSED_DAY} · no countdown · solves still tracked ·
+              streak kept
+            </span>
+          </summary>
+          <div className="border-t border-border px-4 py-4">
+            {pause ? (
+              <div className="flex flex-col gap-3">
+                <p className="font-mono text-xs text-text-muted">
+                  <span className="text-rest">
+                    {pauseStarted ? "Paused" : "Pausing"}{" "}
+                    {formatDateLabel(pause.startDate)} →{" "}
+                    {pause.endDate
+                      ? formatDateLabel(pause.endDate)
+                      : "until you resume"}
+                  </span>
+                  {pause.reason && ` — ${pause.reason}`}
+                </p>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                  <form
+                    action={async (formData: FormData) => {
+                      "use server";
+                      await changePauseEnd(friend.id, pause.id, formData);
+                    }}
+                    className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-end"
+                  >
+                    <label className="flex flex-col gap-1 font-mono text-[10px] tracking-widest text-text-muted uppercase">
+                      Until (blank = until you resume)
+                      <input
+                        type="date"
+                        name="end"
+                        min={
+                          pauseStarted ? todayStr : dayKeyToStr(pause.startDate)
+                        }
+                        defaultValue={
+                          pause.endDate ? dayKeyToStr(pause.endDate) : ""
+                        }
+                        className="border border-border bg-bg px-2 py-1.5 font-mono text-xs text-text-primary outline-none focus:border-rest"
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      className="cursor-pointer border border-rest/40 bg-rest-dim px-4 py-1.5 font-mono text-[10px] font-bold tracking-widest text-rest uppercase"
+                    >
+                      change end
+                    </button>
+                  </form>
+                  <form
+                    action={async () => {
+                      "use server";
+                      await resumeBet(friend.id, pause.id);
+                    }}
+                  >
+                    <button
+                      type="submit"
+                      title={
+                        pauseStarted
+                          ? "Today stays paused; the bet is back on from tomorrow"
+                          : "Cancel this pause before it starts"
+                      }
+                      className="cursor-pointer border border-border-strong px-4 py-1.5 font-mono text-[10px] font-bold tracking-widest text-text-muted uppercase transition-colors hover:text-legend"
+                    >
+                      {pauseStarted ? "resume from tomorrow" : "cancel pause"}
+                    </button>
+                  </form>
+                </div>
+              </div>
+            ) : (
+              <form
+                action={async (formData: FormData) => {
+                  "use server";
+                  await pauseBet(friend.id, formData);
+                }}
+                className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-end"
+              >
+                <label className="flex flex-col gap-1 font-mono text-[10px] tracking-widest text-text-muted uppercase">
+                  From
+                  <input
+                    type="date"
+                    name="start"
+                    required
+                    min={todayStr}
+                    defaultValue={todayStr}
+                    className="border border-border bg-bg px-2 py-1.5 font-mono text-xs text-text-primary outline-none focus:border-rest"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 font-mono text-[10px] tracking-widest text-text-muted uppercase">
+                  Until (optional)
+                  <input
+                    type="date"
+                    name="end"
+                    min={todayStr}
+                    className="border border-border bg-bg px-2 py-1.5 font-mono text-xs text-text-primary outline-none focus:border-rest"
+                  />
+                </label>
+                <label className="flex flex-1 flex-col gap-1 font-mono text-[10px] tracking-widest text-text-muted uppercase">
+                  Reason (optional)
+                  <input
+                    name="reason"
+                    maxLength={120}
+                    placeholder="RSP, exams, travelling…"
+                    className="border border-border bg-bg px-2 py-1.5 font-mono text-xs text-text-primary outline-none placeholder:text-text-faint focus:border-rest"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className="cursor-pointer border border-rest/40 bg-rest-dim px-4 py-1.5 font-mono text-[10px] font-bold tracking-widest text-rest uppercase"
+                >
+                  pause
+                </button>
+              </form>
+            )}
+            <p className="mt-3 font-mono text-[10px] text-text-faint">
+              Leave &quot;until&quot; blank to resume by hand. Paused days
+              can&apos;t be undone once they&apos;ve passed.
+            </p>
+          </div>
+        </details>
       )}
 
       {friend.inDailyChallenge && MAX_DAYS_OFF_PER_MONTH > 0 && (
@@ -298,7 +481,8 @@ export default async function FriendPage({
             </span>
             Days off
             <span className="ml-2 font-mono text-[10px] tracking-normal normal-case text-text-faint">
-              {MAX_DAYS_OFF_PER_MONTH} per month · no ${DEBT_PER_MISSED_DAY}, streak kept
+              {MAX_DAYS_OFF_PER_MONTH} per month · no ${DEBT_PER_MISSED_DAY},
+              streak kept
             </span>
           </summary>
           <div className="border-t border-border px-4 py-4">
@@ -346,7 +530,9 @@ export default async function FriendPage({
                       className="flex items-center justify-between font-mono text-xs text-text-muted"
                     >
                       <span>
-                        <span className="text-rest">{formatDateLabel(d.date)}</span>
+                        <span className="text-rest">
+                          {formatDateLabel(d.date)}
+                        </span>
                         {d.reason && ` — ${d.reason}`}
                       </span>
                       <form
@@ -392,6 +578,7 @@ export default async function FriendPage({
             const resultDay = dayKeyToStr(result.date);
             const isToday = resultDay === todayStr;
             const isOff = daysOff.has(resultDay);
+            const isPaused = paused.has(resultDay);
             return (
               <li
                 key={result.id}
@@ -451,6 +638,10 @@ export default async function FriendPage({
                   ) : isOff ? (
                     <span className="border border-rest/40 bg-rest-dim px-2 py-1 font-mono text-[10px] font-bold tracking-widest text-rest uppercase">
                       day off
+                    </span>
+                  ) : isPaused ? (
+                    <span className="border border-dashed border-rest/40 bg-rest-dim px-2 py-1 font-mono text-[10px] font-bold tracking-widest text-rest uppercase">
+                      paused
                     </span>
                   ) : isToday ? (
                     <span className="pulse-pending border border-pending/40 bg-pending-dim px-2 py-1 font-mono text-[10px] font-bold tracking-widest text-pending uppercase">
@@ -559,7 +750,9 @@ function StatTile({
       <dt className="font-mono text-[9px] tracking-widest text-text-muted uppercase">
         {label}
       </dt>
-      <dd className="font-display text-xl font-bold text-text-primary">{value}</dd>
+      <dd className="font-display text-xl font-bold text-text-primary">
+        {value}
+      </dd>
       {sub && <dd className="font-mono text-[10px] text-text-faint">{sub}</dd>}
     </div>
   );

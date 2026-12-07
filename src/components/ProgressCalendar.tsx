@@ -22,6 +22,7 @@ export function ProgressCalendar({
   todayStr,
   days,
   daysOff,
+  paused,
   difficultyBySlug,
   prevHref,
   nextHref,
@@ -31,6 +32,7 @@ export function ProgressCalendar({
   todayStr: string;
   days: Map<string, CalendarDay>;
   daysOff: Map<string, string | null>;
+  paused: Set<string>; // days the $ bet was (or will be) paused
   difficultyBySlug: Map<string, string>;
   prevHref: string;
   nextHref: string | null;
@@ -50,7 +52,7 @@ export function ProgressCalendar({
     if (!day) continue;
     solved += day.problemSlugs.length;
     points += day.pointsEarned;
-    if (d < todayStr && day.inChallenge && !daysOff.has(d)) {
+    if (d < todayStr && day.inChallenge && !daysOff.has(d) && !paused.has(d)) {
       counted++;
       if (day.metGoal) met++;
     }
@@ -114,6 +116,7 @@ export function ProgressCalendar({
             day={days.get(d)}
             off={daysOff.has(d)}
             offReason={daysOff.get(d) ?? null}
+            paused={paused.has(d)}
             difficultyBySlug={difficultyBySlug}
           />
         ))}
@@ -124,6 +127,7 @@ export function ProgressCalendar({
         <Legend className="bg-pending/60" label="today" />
         <Legend className="bg-bounty/50" label="missed" />
         <Legend className="bg-rest/50" label="day off" />
+        <Legend className="border border-dashed border-rest/70" label="paused" />
         <span>number = problems solved</span>
       </div>
     </section>
@@ -156,6 +160,7 @@ function DayCell({
   day,
   off,
   offReason,
+  paused,
   difficultyBySlug,
 }: {
   dateStr: string;
@@ -163,6 +168,7 @@ function DayCell({
   day: CalendarDay | undefined;
   off: boolean;
   offReason: string | null;
+  paused: boolean;
   difficultyBySlug: Map<string, string>;
 }) {
   const isToday = dateStr === todayStr;
@@ -182,6 +188,12 @@ function DayCell({
   } else if (off) {
     tone = "bg-rest-dim border-rest/40 text-rest";
     status = offReason ? `day off — ${offReason}` : "day off";
+  } else if (paused) {
+    tone =
+      count > 0
+        ? "bg-legend-dim border-dashed border-rest/40 text-text-muted"
+        : "bg-rest-dim/50 border-dashed border-rest/40 text-rest";
+    status = count > 0 ? "paused (practised)" : "paused";
   } else if (isToday) {
     tone = "bg-pending-dim border-pending/50 text-pending";
     status = "in progress";
